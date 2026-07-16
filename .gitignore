@@ -1,0 +1,14 @@
+.env.local
+venv_bench/
+gpqa/venv/
+HELMET/env/
+gorilla/berkeley-function-call-leaderboard/env/
+__pycache__/
+*.pyc
+eval_results/
+*.pkl
+HELMET/data/
+HELMET/eval_results/
+*.tar.gz
+requirements_*.txt
+LLM-Benchmarking_code.tar.gz
