@@ -144,7 +144,9 @@ def parse_mcq_multi_row(row):
     answer_raw = row.get("Answer", "[]")
     try:
         answer_list = json.loads(answer_raw)
-        correct_answers = [a.replace("Option ", "") for a in answer_list]
+        # Map "Option 1" -> "A", "Option 2" -> "B", etc.
+        letter_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E", "6": "F"}
+        correct_answers = [letter_map.get(a.replace("Option ", ""), a) for a in answer_list]
     except json.JSONDecodeError:
         correct_answers = []
     return question, options, correct_answers
@@ -159,7 +161,19 @@ def parse_mcq_single_row(row):
         "C": row.get("Option 3", ""),
         "D": row.get("Option 4", ""),
     }
-    answer = row.get("Answer", "").replace("Option ", "")
+    answer_raw = row.get("Answer", "")
+    # Handle both "Option 1" and '["Option 1"]' formats
+    if answer_raw.startswith("["):
+        try:
+            import json
+            ans_list = json.loads(answer_raw)
+            answer_raw = ans_list[0]
+        except:
+            pass
+    answer = answer_raw.replace("Option ", "")
+    # Map "1" -> "A", "2" -> "B", etc.
+    letter_map = {"1": "A", "2": "B", "3": "C", "4": "D"}
+    answer = letter_map.get(answer, answer)
     return question, options, answer
 
 
