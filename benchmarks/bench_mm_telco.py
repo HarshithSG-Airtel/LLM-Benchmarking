@@ -204,24 +204,68 @@ def format_classification_prompt(question_context):
 
 
 def extract_mcq_answer(model_response):
-    """Extract MCQ answer from model response."""
+    """Extract MCQ answer(s) from model response. Returns list of letters for multi-correct, single letter for single-correct."""
     if not model_response:
-        return None
-    resp = model_response.strip().upper()
-    for letter in ['A', 'B', 'C', 'D', 'E', 'F']:
-        if resp == letter or resp == f'({letter})' or resp == f'OPTION {letter}':
-            return letter
-    patterns = [
-        r'\b([A-F])\b',
-        r'\(([A-F])\)',
-        r'OPTION[:\s]*([A-F])',
-        r'ANSWER[:\s]*([A-F])',
+        return []
+    resp = model_response.strip()
+    resp_upper = resp.upper()
+    
+    # Exact single match
+    if resp_upper in ['A', 'B', 'C', 'D', 'E', 'F']:
+        return [resp_upper]
+    if resp_upper in ['(A)', '(B)', '(C)', '(D)', '(E)', '(F)']:
+        return [resp_upper[1]]
+    if resp_upper.startswith('OPTION '):
+        return [resp_upper[7]]
+    
+    # Look for comma/space separated letters after "answer:" (multi-correct)
+    multi_match = re.search(r'answer[:\s]+([A-F][,\s]*[A-F].*)', resp_upper, re.IGNORECASE)
+    if multi_match:
+        letters = re.findall(r'[A-F]', multi_match.group(1))
+        if len(letters) > 1:
+            return letters
+    
+    # Look for explicit single answer patterns
+    answer_patterns = [
+        r'answer[:\s]+([A-F])\b',
+        r'correct[:\s]+([A-F])\b',
+        r'selection[:\s]+([A-F])\b',
+        r'choice[:\s]+([A-F])\b',
+        r'recommend[:\s]+([A-F])\b',
+        r'should[:\s]+be\s+([A-F])\b',
+        r'option[:\s]+([A-F])\b',
+        r'therefore[:\s]+([A-F])\b',
+        r'so[:\s]+([A-F])\b',
+        r'thus[:\s]+([A-F])\b',
+        r'finally[:\s]+([A-F])\b',
+        r'in\s+conclusion[:\s]+([A-F])\b',
     ]
-    for pat in patterns:
-        match = re.search(pat, resp)
+    for pat in answer_patterns:
+        match = re.search(pat, resp_upper)
         if match:
-            return match.group(1).upper()
-    return None
+            return [match.group(1)]
+    
+    # Look for parenthesized letters
+    parens = re.findall(r'\(([A-F])\)', resp_upper)
+    if parens:
+        return parens
+    
+    # Look for "X." or "X)" patterns at start of lines
+    dots = re.findall(r'^([A-F])[\.\)]', resp_upper, re.MULTILINE)
+    if dots:
+        return dots
+    
+    # Look for "Option X" patterns
+    option_refs = re.findall(r'option[:\s]+([A-F])\b', resp_upper)
+    if option_refs:
+        return option_refs
+    
+    # Fallback: find first standalone letter
+    match = re.search(r'\b([A-F])\b', resp_upper)
+    if match:
+        return [match.group(1)]
+    
+    return []
 
 
 def compute_bleu_score(hypothesis, references):
@@ -362,11 +406,13 @@ async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate,
             pred = extract_mcq_answer(r["prediction"])
             if task_cfg["type"] == "mcq_multi":
                 q, opts, correct_answers = parsed[i]
-                if pred and pred in correct_answers:
+                # For multi-correct: pred is list of letters, check if any match
+                if pred and any(p in correct_answers for p in pred):
                     correct += 1
             else:
                 q, opts, correct_answer = parsed[i]
-                if pred == correct_answer:
+                # For single-correct: pred should be list with one letter
+                if pred and pred[0] == correct_answer:
                     correct += 1
         metrics["accuracy"] = correct / max(len(parsed), 1)
         print(f"  Accuracy: {metrics['accuracy']:.4f} ({correct}/{len(parsed)})", flush=True)
