@@ -1,0 +1,28 @@
+# input_max_length: 131072,131072,131072,131072,131072,131072,131072,131072,131072,131072,131072,131072,131072
+# datasets: ruler_niah_s_1,ruler_niah_s_2,ruler_niah_s_3,ruler_niah_mk_1,ruler_niah_mk_2,ruler_niah_mk_3,ruler_niah_mq,ruler_niah_mv,ruler_cwe,ruler_fwe,ruler_vt,ruler_qa_1,ruler_qa_2
+# generation_max_length: 50,50,50,50,50,100,100,50,100,50,50,50,50
+# test_files: data/ruler/niah_single_1/validation_131072.jsonl,data/ruler/niah_single_2/validation_131072.jsonl,data/ruler/niah_single_3/validation_131072.jsonl,data/ruler/niah_multikey_1/validation_131072.jsonl,data/ruler/niah_multikey_2/validation_131072.jsonl,data/ruler/niah_multikey_3/validation_131072.jsonl,data/ruler/niah_multiquery/validation_131072.jsonl,data/ruler/niah_multivalue/validation_131072.jsonl,data/ruler/cwe/validation_131072.jsonl,data/ruler/fwe/validation_131072.jsonl,data/ruler/vt/validation_131072.jsonl,data/ruler/qa_1/validation_131072.jsonl,data/ruler/qa_2/validation_131072.jsonl
+# demo_files: ',,,,,,,,,,,,'
+# use_chat_template: false
+# max_test_samples: 100
+# shots: 0
+# stop_new_line: false
+# model_name_or_path: meta-llama/Llama-3.1-8B-Instruct
+
+input_max_length: 131072,131072,131072,131072,131072,131072,131072,131072,131072,131072,131072,131072,131072
+datasets: ruler_niah_s_1,ruler_niah_s_2,ruler_niah_s_3,ruler_niah_mk_1,ruler_niah_mk_2,ruler_niah_mk_3,ruler_niah_mq,ruler_niah_mv,ruler_cwe,ruler_fwe,ruler_vt,ruler_qa_1,ruler_qa_2
+# Increased all generation lengths to 1000 to allow for <think> blocks and full answers
+generation_max_length: 1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000
+test_files: data/ruler/niah_single_1/validation_131072.jsonl,data/ruler/niah_single_2/validation_131072.jsonl,data/ruler/niah_single_3/validation_131072.jsonl,data/ruler/niah_multikey_1/validation_131072.jsonl,data/ruler/niah_multikey_2/validation_131072.jsonl,data/ruler/niah_multikey_3/validation_131072.jsonl,data/ruler/niah_multiquery/validation_131072.jsonl,data/ruler/niah_multivalue/validation_131072.jsonl,data/ruler/cwe/validation_131072.jsonl,data/ruler/fwe/validation_131072.jsonl,data/ruler/vt/validation_131072.jsonl,data/ruler/qa_1/validation_131072.jsonl,data/ruler/qa_2/validation_131072.jsonl
+demo_files: ',,,,,,,,,,,,'
+# ENABLED Chat template so the model recognizes the difference between context and instructions
+use_chat_template: true
+max_test_samples: 100
+shots: 0
+stop_new_line: false
+# Change this back to your Qwen model if that's what you are actively benchmarking
+model_name_or_path: meta-llama/Llama-3.1-8B-Instruct
+# Added fields to force re-evaluation and enable reasoning
+overwrite: true
+thinking: true
+num_workers: 4
