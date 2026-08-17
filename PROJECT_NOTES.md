@@ -6,8 +6,88 @@ This project establishes a comprehensive benchmarking infrastructure for evaluat
 - **Long-context understanding** (RULER, HELMET)
 - **Function/tool calling** (BFCL V4 via Gorilla repo)
 - **Reasoning and QA** (GPQA, MMLU-Pro)
+- **Throughput/Performance** (TTFT)
+- **Telecom QA** (MM-TelcoBench)
 
 All benchmarks use a consistent vLLM endpoint for fair comparison and log results to MLflow for tracking.
+
+---
+
+## Consolidated Makefile Plan (2026-07-22)
+
+### Overview
+Consolidating all benchmark commands into a single parent Makefile with consistent naming scheme.
+
+### Naming Convention
+- **Terminal logs:** `eval_results/run_logs/<command>_<model>_<timestamp>.log`
+- **Benchmark outputs:** `eval_results/<benchmark_name>/<command>_<model>_<timestamp>/`
+
+### Command Structure
+
+**Master Command:**
+- `make run-all` — Runs all 7 benchmarks sequentially
+
+**Individual Benchmarks:**
+- `make run-bfclv4` — BFCL V4 (with sub-benchmarks)
+- `make run-ttft` — TTFT/Throughput profiling (single command)
+- `make run-gpqa` — GPQA (with sub-benchmarks)
+- `make run-ruler` — RULER (with sub-benchmarks — blocked until stability fixed)
+- `make run-mmtelco` — MM-TelcoBench (with sub-benchmarks)
+- `make run-helmet` — HELMET (with sub-benchmarks)
+- `make run-mmlupro` — MMLU-Pro (single command)
+
+### Sub-Benchmark Commands
+
+**BFCL V4 (7 sub-benchmarks):**
+- `run-bfclv4-simple-python`
+- `run-bfclv4-parallel`
+- `run-bfclv4-multiple`
+- `run-bfclv4-multi-turn-base`
+- `run-bfclv4-multi-turn-miss-func`
+- `run-bfclv4-multi-turn-miss-param`
+- `run-bfclv4-multi-turn-long-context`
+
+**GPQA (5 prompt types):**
+- `run-gpqa-zero-shot` (currently used)
+- `run-gpqa-few-shot`
+- `run-gpqa-self-consistency`
+- `run-gpqa-retrieval`
+- `run-gpqa-retrieval-content`
+
+**MM-TelcoBench (10 tasks — 3 skipped):**
+- `run-mmtelco-5g-faults-mcq`
+- `run-mmtelco-mcq`
+- `run-mmtelco-long-qa`
+- `run-mmtelco-long-qa-v2`
+- `run-mmtelco-blog-qa`
+- `run-mmtelco-ner-type`
+- `run-mmtelco-pcap-filter`
+- `run-mmtelco-image-mcq`
+- `run-mmtelco-image-qa`
+- `run-mmtelco-image-caption`
+- **Skipped:** `info_retrieval`, `image_classification`, `image_retrieval`
+
+**HELMET (8 sub-benchmarks):**
+- `run-helmet-citation`
+- `run-helmet-longqa`
+- `run-helmet-summ`
+- `run-helmet-icl`
+- `run-helmet-rag`
+- `run-helmet-rerank`
+- `run-helmet-recall`
+- `run-helmet-niah`
+
+**MMLU-Pro (single command):**
+- `run-mmlupro`
+- Future: Could expand to 64 subjects
+
+### Output Directory Issues
+- **BFCL V4:** Currently outputs to `gorilla/berkeley-function-call-leaderboard/eval_results/` — needs to be `eval_results/`
+- **HELMET:** Currently outputs to `HELMET/eval_results/` — needs to be `eval_results/`
+
+### Known Issues
+- **RULER:** Stability issues — needs fixing before sub-benchmark implementation
+- **GPQA Diamond vs Main:** Need to verify which dataset is standard
 
 ---
 
@@ -364,14 +444,18 @@ for e in zero_shot 5_shot zero_shot_chain_of_thought chain_of_thought; do
 done
 ```
 
-**Output:** `gpqa/baseline_results/`
+**Output:** `eval_results/gpqa/{model}_{timestamp}/{prompt_type}/` (CSV, log, JSONL)
 
-**Why GPQA:**
-- **Graduate-Level:** Tests deep domain understanding (not just undergraduate)
-- **Hard:** Designed to be difficult even for strong models
-- **Scientific Reasoning:** Physics, Chemistry, Biology at graduate level
-- **Google-Proof:** Requires understanding, not just retrieval
-- **Research Benchmark:** Used to evaluate models for scientific applications
+**Stuck Detection:**
+- Python orchestrator kills process after 30 min of no output (stuck_idle_timeout)
+- Wall-clock timeout is separate (e.g., 90000s for GPQA self-consistency, 1800s for others)
+- Makefile no longer has a hard timeout — Python handles all process termination
+- See `scripts/run_all_benchmarks.py:196` for stuck detection logic
+
+**Progress Reporting:**
+- Inner scripts emit `PROGRESS {current}/{total} {accuracy:.4f} {refusals}` to stdout every 5%
+- Orchestrator parses these and includes accuracy/refusals in master log
+- Format: `[GPQA 5-shot] 25% | 112/448 | Elapsed: 32m | ETA: 96m | Speed: 0.058it/s | Accuracy: 0.3013 | Refusals: 14/112`
 
 **Known Issues:**
 1. ⚠️ **HF_TOKEN Required:** Dataset is gated on HuggingFace
@@ -657,6 +741,7 @@ f.write(f"        Error: {error_msg[:200]}\n\n")
 2. ⚠️ **Python 3.9** - Requires older Python version (venv already set up at `gpqa/venv/`)
 3. ⚠️ **Model name mapping** - Scripts expect `gpt-4`, `gpt-3.5-turbo` (need to map to vLLM)
 4. ⚠️ **MLflow integration** - Not yet integrated (to be done)
+5. ✅ **Self-Consistency Optimization** - Reduced `SELF_CONSISTENCY_SAMPLES` from 20→5 and `max_tokens` from 1000→500 in `baselines/utils.py` and `baselines/closed_book.py` and `baselines/run_baseline.py`. Runtime reduced from ~10 hours to ~2.5 hours. Self-consistency generates 5 samples per example with temperature=0.7, then uses majority voting to select the final answer.
 
 ---
 
@@ -897,4 +982,155 @@ Added known issues:
 - BFCL-Hi (Hindi) skipped for now, add if product need arises
 - SerpAPI key required for `web_search` agentic tests in BFCL V4
 - Case sensitivity in BFCL grader may need patching for some models
+
+---
+
+## 2026-07-21 Bug Fix Session
+
+### Server Migration
+- Old server disk at 100% (472G/492G), migrated to new server via GCS
+- Created `scripts/setup_project.sh` for one-command setup on new server
+- Created `scripts/migrate_to_gcs.sh` for streaming tarball to GCS
+
+### HELMET Fixes (4 bugs confirmed from running)
+1. **ICL `trust_remote_code=True`** — Deprecated, removed from 5 dataset loaders
+2. **multi_lexsum `.filter()` crash** — Fixed dict.filter usage
+3. **infbench_choice_eng format error** — Fixed index out of range with variable options
+4. **RAG F1=0.0** — Fixed by using `prompt_template` instead of `user_template` in OpenAIModel/AnthropicModel
+
+### HELMET Additional Fixes (from code audit)
+5. **multi_lexsum local JSONL crash** — `all_data` reassigned from DatasetDict to Dataset
+6. **infbench split name extraction** — Extracted length number instead of subset name
+7. **infbench choice_eng answer extraction** — Answer text not in options list
+8. **Makefile `--use_chat_template True` override** — Overrode config values for 5 tasks
+
+### MM-TelcoBench Bugs (from run log analysis)
+9. **ModuleNotFoundError: shared_utils** — Wrong import path `from benchmarks.shared_utils`
+10. **0% accuracy on MCQ tasks** — "Option 1" not mapped to "A"
+11. **Missing data files** — 5 CSV files have different names than TASKS config
+12. **Unsupported task types** — `info_retrieval` (retrieval) and `image_mcq` not implemented
+
+### MMLU-Pro Issue
+13. **Interactive terminal bug** — `evaluate_from_apiX.py` starts interactive mode when run directly
+
+### Files Modified
+- `HELMET/data.py` — multi_lexsum, infbench fixes
+- `HELMET/model_utils.py` — TogetherModel/GeminiModel prompt_template fallback, tokenize warning
+- `HELMET/Makefile` — Removed `--use_chat_template True` override
+- `benchmarks/bench_mm_telco.py` — shared_utils import, TASKS config paths
+- `BUGS.md` — Added issues #8-16
+- `TODO.md` — Updated with current status
+- `PROJECT_NOTES.md` — This file
+
+### Verification Status
+- HELMET fixes: Need to run `make run-summ` and `make run-longqa` to verify
+- MM-TelcoBench fixes: Need to re-run benchmark to verify
+- MMLU-Pro: Use `nohup ... < /dev/null` or `run_all_benchmarks.py` script
+
+### Lessons Learned
+1. **Log files tell the truth** — Always check the latest run log before claiming fixes work
+2. **Don't trust "it's in place"** — Verify with actual run output
+3. **Sub-repos have own .git** — HELMET/, MMLU-Pro/, gorilla/, gpqa/ are nested repos; changes there aren't in main repo
+4. **Interactive scripts need stdin redirect** — Use `< /dev/null` or subprocess.PIPE for background execution
 - **Gorilla repo** contains multiple components (BFCL, OpenFunctions, Agent Arena, GoEx, RAFT, APIBench) - we only use BFCL V4
+---
+
+## Session Date: 2026-07-21 — Master Fix Implementation
+
+### Objective
+Fix all benchmark logging, progress reporting, and consistency issues across all 7 benchmarks before running full evaluation suite.
+
+### Changes Implemented
+
+#### 1. Created `scripts/progress_logger.py` (NEW)
+- Shared progress monitoring module for all benchmarks
+- Forced progress updates every N minutes
+- Stuck detection (no progress for X minutes → warn)
+- Consistent logging format across all benchmarks
+
+#### 2. Fixed `scripts/run_all_benchmarks.py`
+- **Stderr streaming in real-time:** Added threaded stdout/stderr streaming to prevent log file from blocking
+- **Benchmark order updated:** BFCL → TTFT → GPQA → RULER → MM-TelcoBench → HELMET → MMLU-Pro
+- **Added `--progress-interval` argument:** Configurable progress logging interval (default: 300s)
+
+#### 3. Updated `Makefile`
+- Added `PROGRESS_INTERVAL ?= 300` variable (configurable via command line)
+- Updated display text to reflect new benchmark order and timings
+
+#### 4. Fixed `HELMET/model_utils.py`
+- **Batch API polling:** Changed from 5s to 30s interval (reduces API calls by 75%)
+- **Progress logging:** Logs batch status every 5 minutes instead of every 5 seconds
+- **tqdm frequency:** Reduced to show only final progress bar (no intermediate updates)
+
+#### 5. Fixed `HELMET/eval.py`
+- **Suppress verbose output:** Only print first 5 examples, then every 50 examples
+- Before: Every example printed with full question/answer/output details
+- After: Only progress updates every 50 examples
+
+#### 6. Fixed `gpqa/baselines/run_baseline.py`
+- **Suppress verbose output:** Verbose mode already defaults to False
+- **Added progress logging:** Logs progress every 10 examples
+
+#### 7. Fixed `benchmarks/run_benchmark.py` (RULER)
+- **Reduced lm-eval verbosity:** Set `verbosity="WARNING"` to reduce logging noise
+
+#### 8. Fixed `benchmarks/bench_perf.py` (TTFT)
+- **Added scenario counter:** Shows `[X/total]` progress in each scenario header
+- **Consistent output format:** Simplified and standardized output
+
+#### 9. Fixed `benchmarks/bench_mm_telco.py`
+- **Added task progress counter:** Shows `[X/total]` for each task
+- **Improved error handling:** Flushes console output for real-time visibility
+
+#### 10. Fixed `gorilla/berkeley-function-call-leaderboard/bfcl_eval_custom_evaluator.py`
+- **Multiple result directory support:** Checks multiple locations for result files
+- **Standardized output:** Results saved to `eval_results/BFCL V4/{model}/`
+
+#### 11. Fixed BFCL .env Configuration
+- **Root cause:** bfcl tool was looking for `.env` file in `gorilla/berkeley-function-call-leaderboard/` but it was a broken symlink to `/proc/self/fd/0`
+- **Fix:** Created proper `.env` file with VLLM_API_KEY, OPENAI_API_KEY, and OPENAI_BASE_URL
+- **Fixed ROOT_DIR** in BFCL Makefile to point to project root
+
+#### 12. Reduced BFCL Progress Bar Frequency
+- **Issue:** tqdm progress bar updating every 0.2 seconds, cluttering logs
+- **Fix:** Set `mininterval=30` and `minninterval=30` in `_llm_response_generation.py` and `eval_runner.py`
+- **Result:** Progress updates now only every 30 seconds
+
+#### 13. Fixed HELMET Output Directory
+- **Issue:** HELMET was saving to local `HELMET/eval_results/` instead of parent's `eval_results/`
+- **Fix:** Updated `HELMET/Makefile` and `HELMET/benchmarks/run_helmet.py` to always use absolute path to parent's eval_results
+- **Result:** All results now correctly saved to `eval_results/HELMET/{model}/{timestamp}/{task}/`
+
+### Key Decisions
+1. **PROGRESS_INTERVAL:** 300 seconds (5 minutes)
+2. **Stuck threshold:** 1800 seconds (30 minutes) for all benchmarks
+3. **tqdm behavior:** Reduce frequency (30s mininterval), do NOT disable entirely
+4. **Batch API polling:** 30 seconds with 5-minute progress logs
+5. **Benchmark order:** BFCL → TTFT → GPQA → RULER → MM-TelcoBench → HELMET → MMLU-Pro
+6. **Result location:** All benchmarks save to `eval_results/{benchmark_name}/` (parent folder)
+
+### Files Modified (13 total)
+1. `scripts/progress_logger.py` (NEW) — Shared progress monitoring module
+2. `scripts/run_all_benchmarks.py` — Stderr streaming, benchmark order, --progress-interval arg
+3. `Makefile` — PROGRESS_INTERVAL variable, benchmark order display
+4. `HELMET/model_utils.py` — Batch API polling (30s), progress logging (5min)
+5. `HELMET/eval.py` — Suppress verbose Example N printing
+6. `HELMET/Makefile` — Always use parent's eval_results
+7. `HELMET/benchmarks/run_helmet.py` — Always use absolute path
+8. `gpqa/baselines/run_baseline.py` — Suppress question/answer printing
+9. `benchmarks/run_benchmark.py` (RULER) — Set verbosity="WARNING"
+10. `benchmarks/bench_perf.py` (TTFT) — Add scenario counter
+11. `benchmarks/bench_mm_telco.py` — Add task progress counter
+12. `gorilla/berkeley-function-call-leaderboard/bfcl_eval_custom_evaluator.py` — Multiple result dir support
+13. `gorilla/berkeley-function-call-leaderboard/bfcl_eval/_llm_response_generation.py` — tqdm mininterval=30
+14. `gorilla/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner.py` — tqdm mininterval=30
+15. `gorilla/berkeley-function-call-leaderboard/Makefile` — Fixed ROOT_DIR to project root
+16. `gorilla/berkeley-function-call-leaderboard/.env` (NEW) — API credentials for bfcl tool
+
+### Verification Status
+All modified files pass Python syntax validation. BFCL generation tested successfully.
+
+### Next Steps
+1. Test individual benchmarks to verify fixes
+2. Run full benchmark suite with `make run-all PROGRESS_INTERVAL=300`
+3. Monitor logs for any remaining issues

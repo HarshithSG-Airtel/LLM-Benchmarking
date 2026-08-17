@@ -49,6 +49,7 @@ def parse_args():
     parser.add_argument("--output_path", type=str, default="eval_results/")
     parser.add_argument("--benchmark_name", type=str, default="RULER")
     parser.add_argument("--model_name", type=str, default="default")
+    parser.add_argument("--timestamp", type=str, default=None, help="timestamp for output directory (optional, uses datetime.now() if not provided)")
     parser.add_argument("--batch_size", type=str, default="auto")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--seed", type=int, default=0)
@@ -62,7 +63,7 @@ def main():
     args = parse_args()
 
     # Standard output directory: eval_results/RULER/{model}/{timestamp}/
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = args.timestamp if args.timestamp else datetime.now().strftime("%Y%m%d_%H%M%S")
     benchmark_dir = os.path.join(args.output_path, "RULER", args.model_name, timestamp)
     os.makedirs(benchmark_dir, exist_ok=True)
 
@@ -96,6 +97,7 @@ def main():
         limit=args.limit,
         random_seed=args.seed,
         num_fewshot=args.num_fewshot,
+        verbosity="WARNING",  # Reduce logging noise
     )
 
     # Save results

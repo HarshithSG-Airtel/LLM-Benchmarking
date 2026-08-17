@@ -32,6 +32,12 @@ try:
 except ImportError:
     HAS_BERT_SCORE = False
 
+# Suppress noisy library logs (transformers/model loading reports, torch warnings)
+# These are INFO-level diagnostic messages with no actionable content for the benchmark
+import logging
+logging.getLogger("transformers").setLevel(logging.ERROR)
+logging.getLogger("torch").setLevel(logging.ERROR)
+
 try:
     import nltk
     nltk.download('punkt', quiet=True)
@@ -105,13 +111,13 @@ TASKS = {
     },
     "image_qa": {
         "name": "Image Question Answering",
-        "path": "Image_Question_Answering/Image_QA.csv",
+        "path": "Image_Question_Answering/3GPP_Image_Question_Answering.csv",
         "type": "image_open_ended",
         "metrics": ["bleu", "rouge", "bert_score"],
     },
     "image_caption": {
         "name": "Image Caption Generation",
-        "path": "Image_Captioning/Image_Caption.csv",
+        "path": "Image_Question_Answering/3GPP_image_caption_Generation.csv",
         "type": "image_open_ended",
         "metrics": ["bleu", "rouge", "bert_score"],
     },
@@ -359,12 +365,13 @@ async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate,
         print(f"  [SKIP] Data file not found: {data_path}", flush=True)
         return None
 
+    # Warning: image tasks run text-only (no image data included)
+    if task_key.startswith("image_qa") or task_key.startswith("image_caption"):
+        print(f"  [NOTE] {task_key}: running text-only — images not included in prompts", flush=True)
+
     # Parse data based on task type
     if task_cfg["type"] in ["mcq_multi", "mcq_single"]:
         with open(data_path, "r", encoding="utf-8") as f:
-            first_line = f.readline()
-            if first_line.strip() == "":
-                pass  # skip empty line
             reader = csv.DictReader(f)
             rows = list(reader)[:num_prompts]
         if task_cfg["type"] == "mcq_multi":
@@ -394,7 +401,7 @@ async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate,
             if task_cfg["type"] in ["mcq_multi", "mcq_single"]:
                 question, options, correct_answers = item
                 prompt = format_mcq_prompt(question, options)
-            elif task_cfg["type"] == "open_ended":
+            elif task_cfg["type"] in ["open_ended", "image_open_ended"]:
                 question, ref_answers = item
                 prompt = format_open_ended_prompt(question)
             elif task_cfg["type"] == "classification":
@@ -489,6 +496,7 @@ def main():
     parser.add_argument("--num-prompts", type=int, default=100)
     parser.add_argument("--request-rate", type=float, default=1.0)
     parser.add_argument("--output-dir", default="eval_results/", help="Base output directory")
+    parser.add_argument("--timestamp", type=str, default=None, help="timestamp for output directory (optional, uses datetime.now() if not provided)")
     args = parser.parse_args()
 
     if args.tasks == "all":
@@ -496,9 +504,10 @@ def main():
     else:
         task_keys = [t.strip() for t in args.tasks.split(",")]
 
-    # Standard output directory: eval_results/MM-TelcoBench/{model}_{timestamp}/
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    benchmark_dir = os.path.join(args.output_dir, "MM-TelcoBench", f"{args.model}_{timestamp}")
+    # Standard output directory: eval_results/MM-TelcoBench/{timestamp}/
+    # timestamp is the full bench name (e.g., run_mmtelco_5g_faults_mcq_Ornith-1.0-35B_20260727_081757)
+    timestamp = args.timestamp if args.timestamp else datetime.now().strftime("%Y%m%d_%H%M%S")
+    benchmark_dir = os.path.join(args.output_dir, "MM-TelcoBench", timestamp)
     os.makedirs(benchmark_dir, exist_ok=True)
 
     t_start = time.time()
@@ -541,21 +550,28 @@ def main():
     print(f"{'='*60}")
     for task_key, metrics in all_metrics.items():
         name = metrics.get("name", task_key)
-        acc = metrics.get("accuracy", 0)
-        bleu = metrics.get("bleu", 0)
-        rouge = metrics.get("rouge", 0)
-        bert = metrics.get("bert_score", 0)
-        print(f"  {name:<35} | Acc: {acc:.4f} | BLEU: {bleu:.4f} | ROUGE: {rouge:.4f} | BERT: {bert:.4f}")
+        if "accuracy" in metrics:
+            print(f"  {name:<35} | Acc: {metrics['accuracy']:.4f}")
+        else:
+            parts = []
+            if "bleu" in metrics:
+                parts.append(f"BLEU: {metrics['bleu']:.4f}")
+            if "rouge" in metrics:
+                parts.append(f"ROUGE: {metrics['rouge']:.4f}")
+            if "bert_score" in metrics:
+                parts.append(f"BERT: {metrics['bert_score']:.4f}")
+            print(f"  {name:<35} | {' | '.join(parts)}")
 
     # Create metadata
-    from benchmarks.shared_utils import create_metadata
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from shared_utils import create_metadata
     params = {
         "model": args.model,
         "api_url": args.api_url,
         "tasks": args.tasks,
         "num_prompts": str(args.num_prompts),
         "request_rate": str(args.request_rate),
-        "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
+        "timestamp": args.timestamp,
     }
 
     create_metadata(benchmark_dir, "MM-TelcoBench", params,

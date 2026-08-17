@@ -223,6 +223,7 @@ def main():
     p.add_argument("--request-rates", default="1,2,4,8,16,32",
                    help="Comma-separated request rates in req/s")
     p.add_argument("--output-dir", default="eval_results/", help="Base output directory")
+    p.add_argument("--timestamp", type=str, default=None, help="timestamp for output directory (optional, uses datetime.now() if not provided)")
     args = p.parse_args()
 
     rates = [float(x) for x in args.request_rates.split(",")]
@@ -230,7 +231,7 @@ def main():
     output_lens = [args.output_len]
 
     # Standard output directory: eval_results/TTFT/Throughput Profiling/{model}_{timestamp}/
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = args.timestamp if args.timestamp else datetime.now().strftime("%Y%m%d_%H%M%S")
     benchmark_dir = os.path.join(args.output_dir, "TTFT", "Throughput Profiling", f"{args.model}_{timestamp}")
     os.makedirs(benchmark_dir, exist_ok=True)
 
@@ -255,15 +256,18 @@ def main():
     console_logs.append(f"Num prompts: {args.num_prompts}")
     print()
 
+    scenario_count = 0
+    total_scenarios = len(input_lens) * len(output_lens) * len(rates)
     for il in input_lens:
         for ol in output_lens:
             for rate in rates:
+                scenario_count += 1
                 label = f"{args.model}_i{il}_o{ol}_r{rate}"
                 sdir = os.path.join(benchmark_dir, f"i{il}_o{ol}")
                 os.makedirs(sdir, exist_ok=True)
 
                 print(f"\n{'=' * 60}")
-                print(f"  Model: {args.model} | Input: {il} tok | Output: {ol} tok")
+                print(f"  [{scenario_count}/{total_scenarios}] {label}")
                 print(f"  Requests: {args.num_prompts} | Rate: {rate} req/s")
                 print(f"{'=' * 60}")
                 console_logs.append(f"--- {label} ---")
@@ -338,7 +342,7 @@ def main():
         "output_len": str(args.output_len),
         "num_prompts": str(args.num_prompts),
         "request_rates": args.request_rates,
-        "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
+        "timestamp": args.timestamp,
     }
 
     # Aggregate metrics for metadata

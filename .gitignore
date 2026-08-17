@@ -1,14 +1,27 @@
+# secrets
 .env.local
-venv_bench/
-gpqa/venv/
-HELMET/env/
-gorilla/berkeley-function-call-leaderboard/env/
+
+# python
 __pycache__/
 *.pyc
+*.egg-info/
+
+# virtualenvs
+venv_bench/
+HELMET/env/
+gpqa/venv/
+gorilla/berkeley-function-call-leaderboard/env/
+
+# datasets, results & caches
 eval_results/
-*.pkl
 HELMET/data/
-HELMET/eval_results/
+*.pkl
 *.tar.gz
-requirements_*.txt
-LLM-Benchmarking_code.tar.gz
+gpqa/logs/
+
+# runtime
+*.log
+*.pid
+
+# local tooling
+.opencode/

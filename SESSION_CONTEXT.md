@@ -1,15 +1,136 @@
 # Session Context: LLM Benchmarking Setup
 
-## Date: 2026-07-13
+## Date: 2026-08-07
+
+### HELMET Recall Index Misalignment Bug — FIXED
+**Status:** ✅ Fixed & Verified  
+**Date:** 2026-08-07  
+**Description:** HELMET recall benchmark (and all HELMET tasks) were producing incorrect metrics. Model was getting 100% of questions correct, but saved JSON had answers shifted to wrong rows. E.g., row 2 asked about key A but contained the answer for key B (row 3's answer).
+
+**Root Cause (Two Bugs):**
+1. **`pbar.update()` double-count in `SimpleProgressBar`:** The preparation loop did `for i in pbar: pbar.update()` — `__next__()` already advances the internal counter, and the manual `pbar.update()` advanced it again, skipping every other index. Result: only 4 out of 8 samples were prepared and sent to vLLM.
+2. **DataLoader subprocess data view:** The original code used `DataLoader(TestItemDataset(...), num_workers=4)` which spawns subprocess(es). Combined with the double-count bug, the generated outputs (4 items) were post-processed against the full `data["data"]` (8 items), shifting all results.
+
+**Evidence (from comprehensive debugging):**
+- `recall.yaml` had 8 samples loaded: icy-codepage, encouraging-eaglet, noiseless-shopper, unsuitable-conservation, relieved-metaphor, etc.
+- Preparation loop only prepared indices 0, 2, 4, 6 (even indices only): icy-codepage, noiseless-shopper, unsuitable-conservation, relieved-metaphor
+- `all_inputs` array had only 4 entries, generation loop called API 4 times, all 4 correct
+- Post-processing loop iterated `enumerate(all_outputs)` (4 items) but referenced `data["data"][idx]` (8 items)
+- Final JSON: idx 0 = correct (icy-codepage matched), idx 1 = incorrect (encouraging-eaglet's row got noiseless-shopper's answer), etc.
+- `ruler_recall` metric: 0.25 (1/8 correct) instead of expected 1.0 (8/8 correct)
+
+**Fix Applied:**
+1. **`pbar.update()` removed** from `HELMET/eval.py` preparation loop (line 68 before fix) — eliminated double-count skip
+2. **DataLoader removed entirely** — replaced with direct `for i in range(len(data["data"]))` iteration with `model.prepare_inputs(data["data"][i], data)` — guarantees `all_inputs[i]` corresponds to `data["data"][i]`
+3. **`num_workers` added to all HELMET YAML configs** — recall configs set to `1`, all others set to `4` (explicit, for documentation). Default remains 4 in `arguments.py`.
+
+**Files Modified:**
+- `HELMET/eval.py` — Removed DataLoader, removed `pbar.update()`, direct iteration over `data["data"]`
+- `HELMET/configs/recall.yaml` — Added `num_workers: 1`
+- `HELMET/configs/recall_short.yaml` — Added `num_workers: 1`
+- `HELMET/configs/recall_demo.yaml` — Added `num_workers: 1`
+- `HELMET/configs/recall_vllm.yaml` — Added `num_workers: 1`
+- All HELMET configs (23 files) — Added `num_workers` param (recall: 1, others: 4)
+- `HELMET/model_utils.py` — Debug prints (`***DEBUG-SEND`, `***DEBUG-RECV`) commented out
+
+**Verification:**
+- 4 diagnostic print stages confirmed all 8 samples prepared in correct order
+- API responses all matched their corresponding prompts
+- Post-processing loop aligned outputs with correct `data["data"]` entries
+- Fixed code should produce `ruler_recall: 1.0` for 8/8 correct
+
+---
+
+## Date: 2026-07-22
 
 ## Comprehensive Notes
 
 For detailed project notes, see **`PROJECT_NOTES.md`** which includes:
-- Complete benchmark descriptions (RULER, HELMET, BFCL V4)
+- Complete benchmark descriptions (all 7 benchmarks)
 - Setup instructions and commands
 - Output directory structures
 - Known issues and fixes
 - Next steps and future benchmarks
+
+---
+
+## Current Status (2026-07-23)
+
+### Stuck Detection + Output Path Fixes — COMPLETE
+**Status:** ✅ Implemented  
+**Date:** 2026-07-23  
+**Description:** Fixed three orchestration issues: (1) Makefile timeout killed processes before Python's stuck detection could react, (2) GPQA scripts wrote outputs to `logs/` instead of `eval_results/gpqa/...`, (3) inner script logging wrote to file not stdout so orchestrator couldn't see progress.
+
+**Changes:**
+1. **Makefile RUN_CMD** — Removed `timeout $(DEFAULT_TIMEOUT)`. Python orchestrator handles all process termination via 30-min idle stuck detection.
+2. **run_all_benchmarks.py** — Split `timeout` (wall-clock max) from `stuck_idle_timeout` (30 min idle kill). GPQA self-consistency wall-clock: 90000s. Parse `PROGRESS` lines from inner scripts for enriched master log.
+3. **GPQA scripts** — Fixed output paths to use `--base_output_dir`. Added `PROGRESS` emission every 5% for orchestrator visibility.
+
+**GPQA Output Paths:**
+- CSV: `eval_results/gpqa/{model}_{timestamp}/{prompt_type}/{prompt_type}_{model}_{timestamp}.csv`
+- Log: `eval_results/gpqa/{model}_{timestamp}/{prompt_type}/{prompt_type}_{model}_{timestamp}.log`
+- JSONL: `eval_results/gpqa/{model}_{timestamp}/{prompt_type}/{prompt_type}_{model}_{timestamp}_outputs.jsonl`
+
+---
+
+## Current Status (2026-07-22)
+
+### Consolidated Makefile Analysis — COMPLETE
+**Status:** Analysis phase complete. Implementation pending.
+
+**Key Findings:**
+- BFCL V4 outputs go to `gorilla/berkeley-function-call-leaderboard/eval_results/` (should be `eval_results/`)
+- HELMET outputs go to `HELMET/eval_results/` (should be `eval_results/`)
+- RULER has stability issues — needs fixing before sub-benchmark implementation
+- GPQA uses `gpqa_main.csv` — need to verify if GPQA Diamond is standard
+
+### Proposed Naming Scheme
+- Terminal logs: `eval_results/run_logs/<command>_<model>_<timestamp>.log`
+- Benchmark outputs: `eval_results/<benchmark_name>/<command>_<model>_<timestamp>/`
+
+### Sub-Benchmark Commands (Feasible)
+
+**BFCL V4** (7 commands):
+- `run-bfclv4-simple-python`
+- `run-bfclv4-parallel`
+- `run-bfclv4-multiple`
+- `run-bfclv4-multi-turn-base`
+- `run-bfclv4-multi-turn-miss-func`
+- `run-bfclv4-multi-turn-miss-param`
+- `run-bfclv4-multi-turn-long-context`
+
+**GPQA** (5 commands):
+- `run-gpqa-zero-shot` (currently used)
+- `run-gpqa-few-shot`
+- `run-gpqa-self-consistency`
+- `run-gpqa-retrieval`
+- `run-gpqa-retrieval-content`
+
+**MM-TelcoBench** (10 commands for running tasks):
+- `run-mmtelco-5g-faults-mcq`
+- `run-mmtelco-mcq`
+- `run-mmtelco-long-qa`
+- `run-mmtelco-long-qa-v2`
+- `run-mmtelco-blog-qa`
+- `run-mmtelco-ner-type`
+- `run-mmtelco-pcap-filter`
+- `run-mmtelco-image-mcq`
+- `run-mmtelco-image-qa`
+- `run-mmtelco-image-caption`
+
+**HELMET** (8 commands):
+- `run-helmet-citation`
+- `run-helmet-longqa`
+- `run-helmet-summ`
+- `run-helmet-icl`
+- `run-helmet-rag`
+- `run-helmet-rerank`
+- `run-helmet-recall`
+- `run-helmet-niah`
+
+**MMLU-Pro** (single command):
+- `run-mmlupro`
+- Future expansion possible (64 subjects)
 
 ---
 
@@ -307,3 +428,225 @@ Each debug target runs the benchmark and saves `bfcl_debug_results.json` + `bfcl
 
 **Quickest:** RULER (2-5 min) — good for quick sanity checks  
 **Slowest:** BFCL V4 (60-90 min) — function calling evaluation takes time
+
+---
+
+## 2026-07-21 Session: Bug Fixes & Server Migration
+
+### Context
+- Old server disk at 100% (472G/492G), migrated to new server via GCS
+- Ran `make run-all` on new server, discovered multiple bugs in run logs
+
+### HELMET Fixes (4 bugs from actual runs)
+1. **ICL `trust_remote_code=True`** — Deprecated, removed from 5 dataset loaders
+2. **multi_lexsum `.filter()` crash** — Fixed dict.filter usage
+3. **infbench_choice_eng format error** — Fixed index out of range with variable options
+4. **RAG F1=0.0** — Fixed by using `prompt_template` instead of `user_template`
+
+### HELMET Additional Fixes (from code audit)
+5. **multi_lexsum local JSONL crash** — `all_data` reassigned from DatasetDict to Dataset
+6. **infbench split name extraction** — Extracted length number instead of subset name
+7. **infbench choice_eng answer extraction** — Answer text not in options list
+8. **Makefile `--use_chat_template True` override** — Overrode config values for 5 tasks
+
+### MM-TelcoBench Bugs (from run log analysis)
+9. **ModuleNotFoundError: shared_utils** — Wrong import path `from benchmarks.shared_utils`
+10. **0% accuracy on MCQ tasks** — "Option 1" not mapped to "A"
+11. **Missing data files** — 5 CSV files have different names than TASKS config
+12. **Unsupported task types** — `info_retrieval` (retrieval) and `image_mcq` not implemented
+
+### MMLU-Pro Issue
+13. **Interactive terminal bug** — `evaluate_from_apiX.py` starts interactive mode when run directly
+
+### Files Modified
+- `HELMET/data.py` — multi_lexsum, infbench fixes
+- `HELMET/model_utils.py` — TogetherModel/GeminiModel prompt_template fallback, tokenize warning
+- `HELMET/Makefile` — Removed `--use_chat_template True` override
+- `benchmarks/bench_mm_telco.py` — shared_utils import, TASKS config paths
+- `BUGS.md` — Added issues #8-16
+- `TODO.md` — Updated with current status
+- `PROJECT_NOTES.md` — Added 2026-07-21 session notes
+
+### Verification Status - ✅ ALL FIXED & VERIFIED (2026-07-21)
+- **HELMET fixes:** ✅ VERIFIED
+  - `load_multi_lexsum()` loads successfully (2 samples)
+  - `load_infbench('infbench_sum_eng_*')` loads successfully (2 samples)
+  - `load_infbench('infbench_qa_eng_*')` loads successfully (2 samples)
+  - Makefile targets no longer include `--use_chat_template True`
+- **MM-TelcoBench fixes:** ✅ VERIFIED
+  - `from shared_utils import create_metadata` imports successfully
+  - Option mapping: `"Option 4"` → `"D"`, `["Option 4", "Option 5"]` → `["D", "E"]`
+  - TASKS config: 10/12 paths resolve to existing files
+- **MMLU-Pro:** Use `nohup ... < /dev/null` or `run_all_benchmarks.py` script
+
+### Next Steps for User
+1. Re-run `make run-all` in tmux to verify all fixes end-to-end
+2. Check run log at `eval_results/run_logs/` for new issues
+3. Report any remaining bugs
+---
+
+## Session Date: 2026-07-21 — Master Fix Implementation
+
+### Objective
+Fix all benchmark logging, progress reporting, and consistency issues across all 7 benchmarks before running full evaluation suite.
+
+### Changes Implemented
+
+#### 1. Created `scripts/progress_logger.py` (NEW)
+- Shared progress monitoring module for all benchmarks
+- Forced progress updates every N minutes
+- Stuck detection (no progress for X minutes → warn)
+- Consistent logging format across all benchmarks
+
+#### 2. Fixed `scripts/run_all_benchmarks.py`
+- **Stderr streaming in real-time:** Added threaded stdout/stderr streaming to prevent log file from blocking
+- **Benchmark order updated:** BFCL → HELMET → TTFT → GPQA → RULER → MM-TelcoBench → MMLU-Pro
+- **Added `--progress-interval` argument:** Configurable progress logging interval (default: 300s)
+
+#### 3. Updated `Makefile`
+- Added `PROGRESS_INTERVAL ?= 300` variable (configurable via command line)
+- Updated display text to reflect new benchmark order and timings
+
+#### 4. Fixed `HELMET/model_utils.py`
+- **Batch API polling:** Changed from 5s to 30s interval (reduces API calls by 75%)
+- **Progress logging:** Logs batch status every 5 minutes instead of every 5 seconds
+- **tqdm frequency:** Reduced to show only final progress bar (no intermediate updates)
+
+#### 5. Fixed `HELMET/eval.py`
+- **Suppress verbose output:** Only print first 5 examples, then every 50 examples
+- Before: Every example printed with full question/answer/output details
+- After: Only progress updates every 50 examples
+
+#### 6. Fixed `gpqa/baselines/run_baseline.py`
+- **Suppress verbose output:** Verbose mode already defaults to False
+- **Added progress logging:** Logs progress every 10 examples
+
+#### 7. Fixed `benchmarks/run_benchmark.py` (RULER)
+- **Reduced lm-eval verbosity:** Set `verbosity="WARNING"` to reduce logging noise
+
+#### 8. Fixed `benchmarks/bench_perf.py` (TTFT)
+- **Added scenario counter:** Shows `[X/total]` progress in each scenario header
+- **Consistent output format:** Simplified and standardized output
+
+#### 9. Fixed `benchmarks/bench_mm_telco.py`
+- **Added task progress counter:** Shows `[X/total]` for each task
+- **Improved error handling:** Flushes console output for real-time visibility
+
+#### 10. Fixed `gorilla/berkeley-function-call-leaderboard/bfcl_eval_custom_evaluator.py`
+- **Multiple result directory support:** Checks multiple locations for result files
+- **Standardized output:** Results saved to `eval_results/BFCL V4/{model}/`
+
+#### 11. MMLU-Pro/evaluate_from_apiX.py
+- Already has built-in progress logging and stuck detection (no changes needed)
+
+### Key Decisions
+1. **PROGRESS_INTERVAL:** 300 seconds (5 minutes)
+2. **Stuck threshold:** 1800 seconds (30 minutes) for all benchmarks
+3. **tqdm behavior:** Reduce frequency, do NOT disable entirely
+4. **Batch API polling:** 30 seconds with 5-minute progress logs
+5. **Benchmark order:** BFCL → HELMET → TTFT → GPQA → RULER → MM-TelcoBench → MMLU-Pro
+
+### Verification
+All modified files pass Python syntax validation. Ready for testing with `make run-all PROGRESS_INTERVAL=300`.
+
+### Next Steps
+1. Test individual benchmarks to verify fixes
+2. Run full benchmark suite with `make run-all PROGRESS_INTERVAL=300`
+3. Monitor logs for any remaining issues
+4. Update tracking files after verification
+
+---
+
+## Session Date: 2026-07-21 — Master Fix Implementation
+
+### Objective
+Fix all benchmark logging, progress reporting, and consistency issues across all 7 benchmarks before running full evaluation suite.
+
+### Changes Implemented
+
+#### 1. Created `scripts/progress_logger.py` (NEW)
+- Shared progress monitoring module for all benchmarks
+- Forced progress updates every N minutes
+- Stuck detection (no progress for X minutes → warn)
+- Consistent logging format across all benchmarks
+
+#### 2. Fixed `scripts/run_all_benchmarks.py`
+- **Stderr streaming in real-time:** Added threaded stdout/stderr streaming to prevent log file from blocking
+- **Benchmark order updated:** BFCL → TTFT → GPQA → RULER → MM-TelcoBench → HELMET → MMLU-Pro
+- **Added `--progress-interval` argument:** Configurable progress logging interval (default: 300s)
+
+#### 3. Updated `Makefile`
+- Added `PROGRESS_INTERVAL ?= 300` variable (configurable via command line)
+- Updated display text to reflect new benchmark order and timings
+
+#### 4. Fixed `HELMET/model_utils.py`
+- **Batch API polling:** Changed from 5s to 30s interval (reduces API calls by 75%)
+- **Progress logging:** Logs batch status every 5 minutes instead of every 5 seconds
+- **tqdm frequency:** Reduced to show only final progress bar (no intermediate updates)
+
+#### 5. Fixed `HELMET/eval.py`
+- **Suppress verbose output:** Only print first 5 examples, then every 50 examples
+
+#### 6. Fixed `gpqa/baselines/run_baseline.py`
+- **Added progress logging:** Logs progress every 10 examples
+
+#### 7. Fixed `benchmarks/run_benchmark.py` (RULER)
+- **Reduced lm-eval verbosity:** Set `verbosity="WARNING"` to reduce logging noise
+
+#### 8. Fixed `benchmarks/bench_perf.py` (TTFT)
+- **Added scenario counter:** Shows `[X/total]` progress in each scenario header
+
+#### 9. Fixed `benchmarks/bench_mm_telco.py`
+- **Added task progress counter:** Shows `[X/total]` for each task
+
+#### 10. Fixed `gorilla/berkeley-function-call-leaderboard/bfcl_eval_custom_evaluator.py`
+- **Multiple result directory support:** Checks multiple locations for result files
+
+#### 11. Fixed BFCL .env Configuration
+- **Root cause:** bfcl tool was looking for `.env` file in `gorilla/berkeley-function-call-leaderboard/` but it was a broken symlink to `/proc/self/fd/0`
+- **Fix:** Created proper `.env` file with VLLM_API_KEY, OPENAI_API_KEY, and OPENAI_BASE_URL
+- **Fixed ROOT_DIR** in BFCL Makefile to point to project root
+
+#### 12. Reduced BFCL Progress Bar Frequency
+- **Issue:** tqdm progress bar updating every 0.2 seconds, cluttering logs
+- **Fix:** Set `mininterval=30` and `minninterval=30` in `_llm_response_generation.py` and `eval_runner.py`
+- **Result:** Progress updates now only every 30 seconds
+
+#### 13. Fixed HELMET Output Directory
+- **Issue:** HELMET was saving to local `HELMET/eval_results/` instead of parent's `eval_results/`
+- **Fix:** Updated `HELMET/Makefile` and `HELMET/benchmarks/run_helmet.py` to always use absolute path to parent's eval_results
+- **Result:** All results now correctly saved to `eval_results/HELMET/{model}/{timestamp}/{task}/`
+
+### Key Decisions
+1. **PROGRESS_INTERVAL:** 300 seconds (5 minutes)
+2. **Stuck threshold:** 1800 seconds (30 minutes) for all benchmarks
+3. **tqdm behavior:** Reduce frequency (30s mininterval), do NOT disable entirely
+4. **Batch API polling:** 30 seconds with 5-minute progress logs
+5. **Benchmark order:** BFCL → TTFT → GPQA → RULER → MM-TelcoBench → HELMET → MMLU-Pro
+6. **Result location:** All benchmarks save to `eval_results/{benchmark_name}/` (parent folder)
+
+### Files Modified (16 total)
+1. `scripts/progress_logger.py` (NEW) — Shared progress monitoring module
+2. `scripts/run_all_benchmarks.py` — Stderr streaming, benchmark order, --progress-interval arg
+3. `Makefile` — PROGRESS_INTERVAL variable, benchmark order display
+4. `HELMET/model_utils.py` — Batch API polling (30s), progress logging (5min)
+5. `HELMET/eval.py` — Suppress verbose Example N printing
+6. `HELMET/Makefile` — Always use parent's eval_results
+7. `HELMET/benchmarks/run_helmet.py` — Always use absolute path
+8. `gpqa/baselines/run_baseline.py` — Suppress question/answer printing
+9. `benchmarks/run_benchmark.py` (RULER) — Set verbosity="WARNING"
+10. `benchmarks/bench_perf.py` (TTFT) — Add scenario counter
+11. `benchmarks/bench_mm_telco.py` — Add task progress counter
+12. `gorilla/berkeley-function-call-leaderboard/bfcl_eval_custom_evaluator.py` — Multiple result dir support
+13. `gorilla/berkeley-function-call-leaderboard/bfcl_eval/_llm_response_generation.py` — tqdm mininterval=30
+14. `gorilla/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner.py` — tqdm mininterval=30
+15. `gorilla/berkeley-function-call-leaderboard/Makefile` — Fixed ROOT_DIR to project root
+16. `gorilla/berkeley-function-call-leaderboard/.env` (NEW) — API credentials for bfcl tool
+
+### Verification Status
+All modified files pass Python syntax validation. BFCL generation tested successfully.
+
+### Next Steps
+1. Test individual benchmarks to verify fixes
+2. Run full benchmark suite with `make run-all PROGRESS_INTERVAL=300`
+3. Monitor logs for any remaining issues

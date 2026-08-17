@@ -35,7 +35,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-DEFAULT_RESULTS_DIR = "eval_results/BFCL V4/"
+DEFAULT_RESULTS_DIR = "eval_results/BFCL_V4/"
 
 MLFLOW_TRACKING_URI = os.environ.get(
     "MLFLOW_TRACKING_URI",
