@@ -13,38 +13,18 @@ echo ""
 echo "Root: $ROOT"
 echo ""
 
-# Step 1: Clone sub-repos (if not present)
+# Step 1: Verify vendored sub-repos (they are committed in this repo)
 echo "============================================================"
-echo "Step 1: Cloning sub-repositories..."
+echo "Step 1: Verifying vendored sub-repositories..."
 echo "============================================================"
 
-if [ ! -d "$ROOT/gpqa" ]; then
-    echo "  Cloning gpqa..."
-    git clone https://github.com/idavidrein/gpqa.git "$ROOT/gpqa"
-else
-    echo "  gpqa already exists, skipping..."
-fi
-
-if [ ! -d "$ROOT/HELMET" ]; then
-    echo "  Cloning HELMET..."
-    git clone https://github.com/princeton-nlp/HELMET.git "$ROOT/HELMET"
-else
-    echo "  HELMET already exists, skipping..."
-fi
-
-if [ ! -d "$ROOT/gorilla" ]; then
-    echo "  Cloning gorilla..."
-    git clone https://github.com/ShishirPatil/gorilla.git "$ROOT/gorilla"
-else
-    echo "  gorilla already exists, skipping..."
-fi
-
-if [ ! -d "$ROOT/MMLU-Pro" ]; then
-    echo "  Cloning MMLU-Pro..."
-    git clone https://github.com/TIGER-Lab/MMLU-Pro.git "$ROOT/MMLU-Pro"
-else
-    echo "  MMLU-Pro already exists, skipping..."
-fi
+for repo in gpqa HELMET gorilla MMLU-Pro mm_telco; do
+    if [ ! -d "$ROOT/$repo" ]; then
+        echo "  ERROR: $repo/ is missing. It should be part of this repository." >&2
+        exit 1
+    fi
+    echo "  $repo/ present"
+done
 
 echo "  Done!"
 echo ""
