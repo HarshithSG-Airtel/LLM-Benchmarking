@@ -1,0 +1,85 @@
+{
+  "run_id": "20261213-161028_qwen3.8-27b-nvfp4_tiny",
+  "model_key": "qwen3.8-27b-nvfp4",
+  "served_name": "nvidia/Qwen3.8-27B-NVFP4",
+  "base_url": "http://localhost:8000/v1",
+  "suite": "tiny",
+  "suite_cfg": {
+    "livecodebench": {
+      "limit": 4
+    },
+    "gpqa_diamond": {
+      "limit": 4,
+      "repeats": 1
+    },
+    "aime": {
+      "years": [
+        2025
+      ],
+      "limit": 3,
+      "repeats": 1
+    },
+    "mmlu_pro": {
+      "limit": 6
+    },
+    "ifeval": {
+      "limit": 6
+    },
+    "mm_telco": {
+      "tasks": {
+        "mcq": 3,
+        "5g_faults": 3,
+        "ner_type": 3
+      }
+    },
+    "ruler_niah": {
+      "lengths": [
+        16384
+      ],
+      "per_cell": 2
+    },
+    "bfcl_v4": {
+      "categories": [
+        "simple_python"
+      ],
+      "limit": 5
+    },
+    "perf": {
+      "concurrency": [
+        4
+      ],
+      "prompts_per_conc": 4
+    }
+  },
+  "git": "af9288c-dirty",
+  "llmbench": "0.1.0",
+  "started": "2026-12-13 16:10:28",
+  "server": {
+    "served": [
+      "nvidia/Qwen3.8-27B-NVFP4"
+    ],
+    "root": "nvidia/Qwen3.8-27B-NVFP4",
+    "max_model_len": 262144
+  },
+  "model_cfg": {
+    "key": "qwen3.8-27b-nvfp4",
+    "served_name": "nvidia/Qwen3.8-27B-NVFP4",
+    "base_url": "http://localhost:8000/v1",
+    "thinking": true,
+    "max_tokens": 32768,
+    "context_len": 262144,
+    "concurrency": 32,
+    "timeout_s": 3600.0,
+    "sampling": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "seed": 1234
+    },
+    "extra_body": {},
+    "tool_mode": "fc",
+    "notes": "vLLM --reasoning-parser qwen3 --tool-call-parser qwen3_xml (see VLLM_Hosting_Commands.md)"
+  },
+  "finished": "2026-12-13 16:38:22",
+  "failed": []
+}

@@ -57,7 +57,7 @@ class MMLUPro(Bench):
         fetch.fetch_hf("mmlu_pro")
         df = pd.read_parquet(fetch.path("mmlu_pro", "data/test-00000-of-00001.parquet"))
         frac = float(self.opts.get("frac", 0.2))
-        df = (df.groupby("category", group_keys=False)
+        df = (df.groupby("category", group_keys=False)[df.columns.tolist()]
                 .apply(lambda g: g.sample(frac=frac, random_state=42)).sort_values("question_id"))
         if self.limit:
             df = df.head(int(self.limit))

@@ -53,10 +53,11 @@ class BFCL(Bench):
             ev += ["--partial-eval"]
         log = (work / "bfcl.log").open("a")
         for cmd in (gen, ev):
-            print(f"  [bfcl] {' '.join(cmd[5:8])} ...", flush=True)
+            step = cmd[len(base)]
+            print(f"  [bfcl] {step} {','.join(cats)} ...", flush=True)
             rc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=work).returncode
             if rc != 0:
-                raise RuntimeError(f"bfcl {cmd[5]} exited {rc}; see {work / 'bfcl.log'}")
+                raise RuntimeError(f"bfcl {step} exited {rc}; see {work / 'bfcl.log'}")
         return self._collect(work / "score", registry, cats, (time.monotonic() - t0) / 60)
 
     def _collect(self, score_dir: Path, registry: str, cats: list[str], wall: float) -> list[dict]:

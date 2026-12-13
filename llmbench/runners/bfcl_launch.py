@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2] / "gorilla" / "berkeley-function-call-leaderboard"
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parents[1] / "scripts"))   # vendored bfcl imports scripts/benchmark_progress.py
 
 registry, served, mode = sys.argv[1:4]
 assert sys.argv[4] == "--"

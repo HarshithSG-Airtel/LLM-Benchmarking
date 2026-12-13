@@ -162,7 +162,7 @@ def compare(base_spec: str, new_spec: str) -> str:
         if bench == "perf":
             d = mb["value"] - ma["value"]
             lines.append(f"| perf (out tok/s) | {ma['value']:.0f} | {mb['value']:.0f} | {d:+.0f} | – | "
-                         f"{'faster' if d > 0 else 'slower'} |")
+                         f"{'faster' if d > 0 else 'slower' if d < 0 else 'same'} |")
             continue
         sa = {k: float(v["score"]) for k, v in a.load_samples(bench).items()}
         sb = {k: float(v["score"]) for k, v in b.load_samples(bench).items()}
@@ -173,7 +173,8 @@ def compare(base_spec: str, new_spec: str) -> str:
             verdict = "▲ better" if lo > 0 else "▼ worse" if hi < 0 else "≈ no significant change"
             ci = f"[{100 * lo:+.1f}, {100 * hi:+.1f}] (n={n})"
         else:
-            verdict, ci = ("unpaired (no shared samples)", "–")
+            shared = len(set(sa) & set(sb))
+            verdict, ci = (f"too few shared samples for a CI (n={shared})", "–")
         bad = " ⚠status" if ma.get("status") != "ok" or mb.get("status") != "ok" else ""
         lines.append(f"| {bench} | {_fmt(ma['value'])} | {_fmt(mb['value'])} | {100 * d:+.1f} | {ci} | {verdict}{bad} |")
     fa, fb = field_scores(a), field_scores(b)
