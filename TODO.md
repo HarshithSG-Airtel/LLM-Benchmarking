@@ -572,3 +572,13 @@ rows = list(csv.DictReader(open(data_path)))
 3. Update run_all_benchmarks.py to use new naming
 4. Verify each command works
 - **Current status:** Analysis phase complete. Implementation pending.
+
+### Venv Portability — Rebuild After Moving the Repo
+**Status:** Open  
+**Description:** All 4 venvs bake in absolute base-python paths (`pyvenv.cfg` `home=`/`executable=`), so a venv created on one host is broken on any other. Symptom: every benchmark in that env dies instantly with `Fatal Python error: init_fs_encoding ... ModuleNotFoundError: No module named 'encodings'`.
+- **Incident (2026-08-17):** `venv_bench` had been created on another machine against `/opt/conda/miniconda3` (gone here) → TTFT/RULER/MM-TelcoBench all failed. Fixed by rebuilding: `rm -rf venv_bench && python3.11 -m venv venv_bench && pip install --no-deps -r requirements_venv_bench.txt` (~12GB install). Current bases: `venv_bench` → `~/.local/python3.11`, `HELMET/env` + `gpqa/venv` + BFCL env → `~/miniconda/envs/gpqa-py311`.
+- **Actions:**
+  1. Run `scripts/setup_venvs.sh` on a new host / after conda layout changes (add a one-liner about this to README setup section).
+  2. Use `pip install --no-deps` for `requirements_venv_bench.txt` — pip ≥ 26 default resolver rejects the pinned freeze (`ResolutionImpossible`, numpy conflict) even though the freeze itself is a valid working env.
+  3. Detection no longer needed in every benchmark: `make check-envs` / `make run-all-benchmarks` preflight already fails fast with a `broken venv? run scripts/setup_venvs.sh` hint (verify hint text stays accurate).
+- **Files:** `venv_bench/`, `HELMET/env/`, `gpqa/venv/`, `gorilla/berkeley-function-call-leaderboard/env/`, `scripts/check_envs.sh`, `scripts/setup_venvs.sh`

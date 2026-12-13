@@ -11,6 +11,7 @@ Usage:
 """
 
 import argparse
+import ast
 import asyncio
 import csv
 import json
@@ -75,13 +76,13 @@ TASKS = {
     },
     "long_qa_v2": {
         "name": "Long Telecom QA V2",
-        "path": "Long_Telecom_Question_Answering_V2/LONG_TelcoBench_V2.csv",
+        "path": "Long_Telecom_Question_Answering/LONG_TelcoBench_V2.csv",
         "type": "open_ended",
         "metrics": ["bleu", "rouge", "bert_score"],
     },
     "blog_qa": {
         "name": "Long-Form Telecom Blog QA",
-        "path": "Long_Telecom_Blog_Question_Answering/Blog_QA.csv",
+        "path": "Long_Telecom_Blog_Question_Answering/Telecom_blog_long_bench.csv",
         "type": "open_ended",
         "metrics": ["bleu", "rouge", "bert_score"],
     },
@@ -99,7 +100,7 @@ TASKS = {
     },
     "pcap_filter": {
         "name": "Scenario-Based PCAP Filter QA",
-        "path": "Scenario_Based_PCAP_Filter_QA/PCAP_Filter_QA.csv",
+        "path": "Scenario_Based_PCAP_Filter_QA/pcap_Bench_500.csv",
         "type": "open_ended",
         "metrics": ["bleu", "rouge", "bert_score"],
     },
@@ -136,6 +137,20 @@ TASKS = {
 }
 
 
+def parse_answer_list(answer_raw):
+    """Parse an Answer cell that may be JSON ('["Option 1", "Option 2"]')
+    or a Python-style list ("['Option 1', 'Option 2']")."""
+    for parser in (json.loads, ast.literal_eval):
+        try:
+            value = parser(answer_raw)
+            if isinstance(value, (list, tuple)):
+                return list(value)
+        except (ValueError, SyntaxError, TypeError):
+            continue
+    # Last resort: pull out "Option N" tokens
+    return re.findall(r"Option\s+\d+", answer_raw)
+
+
 def parse_mcq_multi_row(row):
     """Parse multi-correct MCQ row."""
     question = row.get("Question", "")
@@ -147,14 +162,13 @@ def parse_mcq_multi_row(row):
         "E": row.get("Option 5", ""),
         "F": row.get("Option 6", ""),
     }
-    answer_raw = row.get("Answer", "[]")
-    try:
-        answer_list = json.loads(answer_raw)
-        # Map "Option 1" -> "A", "Option 2" -> "B", etc.
-        letter_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E", "6": "F"}
-        correct_answers = [letter_map.get(a.replace("Option ", ""), a) for a in answer_list]
-    except json.JSONDecodeError:
-        correct_answers = []
+    answer_raw = (row.get("Answer") or "[]").strip()
+    answer_list = parse_answer_list(answer_raw)
+    if not answer_list:
+        print(f"  [WARN] Could not parse Answer value: {answer_raw[:80]!r}", flush=True)
+    # Map "Option 1" -> "A", "Option 2" -> "B", etc.
+    letter_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E", "6": "F"}
+    correct_answers = [letter_map.get(str(a).replace("Option ", "").strip(), str(a)) for a in answer_list]
     return question, options, correct_answers
 
 
@@ -236,13 +250,20 @@ def extract_mcq_answer(model_response):
     if resp_upper in ['(A)', '(B)', '(C)', '(D)', '(E)', '(F)']:
         return [resp_upper[1]]
     if resp_upper.startswith('OPTION '):
-        return [resp_upper[7]]
+        letter_map = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E", "6": "F"}
+        return [letter_map.get(resp_upper[7], resp_upper[7])]
     
     # Look for comma/space separated letters after "answer:" (multi-correct)
     multi_match = re.search(r'answer[:\s]+([A-F][,\s]*[A-F].*)', resp_upper, re.IGNORECASE)
     if multi_match:
         letters = re.findall(r'[A-F]', multi_match.group(1))
         if len(letters) > 1:
+            return letters
+
+    # Bare multi-letter response with no "answer:" prefix, e.g. "B, D, F"
+    if re.fullmatch(r"[\s(),;/&A-F]*[A-F][\s(),;/&A-F]*", resp_upper):
+        letters = re.findall(r'[A-F]', resp_upper)
+        if len(set(letters)) > 1:
             return letters
     
     # Look for explicit single answer patterns
@@ -308,6 +329,9 @@ def compute_rouge_score(hypothesis, references):
     return scores['rouge1'].fmeasure
 
 
+_BERT_SCORE_ERROR_REPORTED = {"done": False}
+
+
 def compute_bert_score(hypothesis, references):
     """Compute BERTScore."""
     if not HAS_BERT_SCORE:
@@ -315,11 +339,28 @@ def compute_bert_score(hypothesis, references):
     try:
         P, R, F1 = bert_score([hypothesis], references, lang="en", verbose=False)
         return F1[0].item()
-    except Exception:
+    except Exception as e:
+        if not _BERT_SCORE_ERROR_REPORTED["done"]:
+            _BERT_SCORE_ERROR_REPORTED["done"] = True
+            print(f"  [ERROR] BERTScore failed ({type(e).__name__}: {e}). "
+                  f"bert_score will be 0.0 for this task — fix the environment "
+                  f"(pip install bert-score, allow HuggingFace model download) and re-run.", flush=True)
         return 0.0
 
 
-async def send_request(session, api_url, api_key, model, prompt, output_len=1024):
+def strip_thinking_blocks(text):
+    """Strip  blocks from a model response, returning only the final answer."""
+    if not text:
+        return text
+    start = text.find("<")
+    end = text.find("")
+    if start != -1 and end != -1 and end > start:
+        # Return everything after the last  block
+        return text[end + 10:].strip()
+    return text
+
+
+async def send_request(session, api_url, api_key, model, prompt, output_len=32000, use_thinking=False):
     """Send a single request and return response."""
     url = f"{api_url}/chat/completions"
     headers = {
@@ -332,6 +373,9 @@ async def send_request(session, api_url, api_key, model, prompt, output_len=1024
         "max_tokens": output_len,
         "temperature": 0.0,
     }
+    if use_thinking:
+        # Reasoning models need a larger token budget for thinking + response
+        payload["max_completion_tokens"] = output_len + 16000
 
     try:
         async with session.post(url, json=payload, headers=headers,
@@ -341,6 +385,8 @@ async def send_request(session, api_url, api_key, model, prompt, output_len=1024
             data = await resp.json()
             message = data["choices"][0]["message"]
             response = message.get("content") or message.get("reasoning_content") or ""
+            if use_thinking and response:
+                response = strip_thinking_blocks(response)
             return {
                 "response": response,
                 "error": "",
@@ -349,7 +395,7 @@ async def send_request(session, api_url, api_key, model, prompt, output_len=1024
         return {"error": str(e), "response": ""}
 
 
-async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate, output_dir):
+async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate, output_dir, max_tokens=32000, use_thinking=False):
     """Run a single task and return metrics."""
     task_cfg = TASKS[task_key]
     task_dir = os.path.join(output_dir, task_key)
@@ -388,10 +434,17 @@ async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate,
         print(f"  [SKIP] Unsupported task type: {task_cfg['type']}")
         return None
 
+    # Determine appropriate token budget per task type
+    if task_cfg["type"] in ["mcq_multi", "mcq_single"]:
+        task_max_tokens = min(max_tokens, 1024)  # MCQ needs short answers
+    else:
+        task_max_tokens = max_tokens  # Open-ended needs full answers
+
     # Send requests
     connector = aiohttp.TCPConnector(limit=64, limit_per_host=32)
     results = []
     interval = 1.0 / request_rate if request_rate > 0 else 0
+    empty_count = 0
 
     async with aiohttp.ClientSession(connector=connector) as session:
         for i, item in enumerate(parsed):
@@ -410,45 +463,62 @@ async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate,
             else:
                 prompt = question
 
-            result = await send_request(session, api_url, api_key, model, prompt)
+            result = await send_request(session, api_url, api_key, model, prompt,
+                                        output_len=task_max_tokens, use_thinking=use_thinking)
             results.append({"question": question, "prediction": result["response"], "error": result["error"]})
+
+            # Count empty predictions (model returned nothing — likely token limit hit)
+            if not result["error"] and not (result["response"] or "").strip():
+                empty_count += 1
 
             if (i + 1) % 10 == 0:
                 print(f"  Processed {i+1}/{len(parsed)} requests...", flush=True)
+
+    # Warn if many predictions are empty
+    if empty_count > 0:
+        pct = empty_count / len(results) * 100
+        print(f"  [WARN] {empty_count}/{len(results)} predictions empty ({pct:.0f}%). "
+              f"Consider increasing --max-tokens or adding --thinking flag for reasoning models.", flush=True)
 
     # Evaluate results
     metrics = {"task": task_key, "name": task_cfg["name"], "num_prompts": len(parsed)}
 
     if task_cfg["type"] in ["mcq_multi", "mcq_single"]:
         correct = 0
+        scored = 0
         for i, r in enumerate(results):
-            if r["error"]:
+            if r["error"] or not (r["prediction"] or "").strip():
                 continue
+            scored += 1
             pred = extract_mcq_answer(r["prediction"])
             if task_cfg["type"] == "mcq_multi":
                 q, opts, correct_answers = parsed[i]
-                # For multi-correct: pred is list of letters, check if any match
-                if pred and any(p in correct_answers for p in pred):
+                # For multi-correct: predicted set must exactly match the correct set
+                if sorted(set(pred)) == sorted(set(correct_answers)):
                     correct += 1
             else:
                 q, opts, correct_answer = parsed[i]
                 # For single-correct: pred should be list with one letter
                 if pred and pred[0] == correct_answer:
                     correct += 1
-        metrics["accuracy"] = correct / max(len(parsed), 1)
-        print(f"  Accuracy: {metrics['accuracy']:.4f} ({correct}/{len(parsed)})", flush=True)
+        metrics["accuracy"] = correct / max(scored, 1)
+        metrics["empty_predictions"] = empty_count
+        print(f"  Accuracy: {metrics['accuracy']:.4f} ({correct}/{scored}), Empty: {empty_count}/{len(results)}", flush=True)
 
     elif task_cfg["type"] == "classification":
         correct = 0
+        scored = 0
         for i, r in enumerate(results):
-            if r["error"]:
+            if r["error"] or not (r["prediction"] or "").strip():
                 continue
+            scored += 1
             pred_type = r["prediction"].strip().lower()
             true_type = parsed[i][1].strip().lower()
             if pred_type == true_type:
                 correct += 1
-        metrics["accuracy"] = correct / max(len(parsed), 1)
-        print(f"  Accuracy: {metrics['accuracy']:.4f} ({correct}/{len(parsed)})", flush=True)
+        metrics["accuracy"] = correct / max(scored, 1)
+        metrics["empty_predictions"] = empty_count
+        print(f"  Accuracy: {metrics['accuracy']:.4f} ({correct}/{scored}), Empty: {empty_count}/{len(results)}", flush=True)
 
     elif task_cfg["type"] == "open_ended":
         bleu_scores = []
@@ -464,7 +534,8 @@ async def run_task(task_key, model, api_url, api_key, num_prompts, request_rate,
             if HAS_ROUGE:
                 rouge_scores.append(compute_rouge_score(hyp, ref_answers))
             if HAS_BERT_SCORE:
-                bert_scores.append(compute_bert_score(hyp, ref_answers))
+                # bert_score expects refs as nested list [[ref1, ref2, ...]] per candidate
+                bert_scores.append(compute_bert_score(hyp, [ref_answers]))
 
         metrics["bleu"] = sum(bleu_scores) / len(bleu_scores) if bleu_scores else 0
         metrics["rouge"] = sum(rouge_scores) / len(rouge_scores) if rouge_scores else 0
@@ -497,12 +568,25 @@ def main():
     parser.add_argument("--request-rate", type=float, default=1.0)
     parser.add_argument("--output-dir", default="eval_results/", help="Base output directory")
     parser.add_argument("--timestamp", type=str, default=None, help="timestamp for output directory (optional, uses datetime.now() if not provided)")
+    parser.add_argument("--max-tokens", type=int, default=32000, help="Max generation tokens (default 32000, use 1024 for simple MCQ)")
+    parser.add_argument("--thinking", action="store_true", help="Enable thinking mode for reasoning models (adds 32k budget, strips  blocks)")
     args = parser.parse_args()
 
     if args.tasks == "all":
         task_keys = list(TASKS.keys())
     else:
         task_keys = [t.strip() for t in args.tasks.split(",")]
+
+    # Pre-warm BERTScore so a missing model download fails here (loudly) instead of
+    # silently scoring every prompt 0.0 mid-run
+    if HAS_BERT_SCORE and any("bert_score" in TASKS.get(t, {}).get("metrics", []) for t in task_keys):
+        print(f"\n[SETUP] Pre-warming BERTScore (downloads roberta-large on first use)...", flush=True)
+        try:
+            bert_score(["warmup"], ["warmup"], lang="en", verbose=False)
+            print(f"[SETUP] BERTScore ready.", flush=True)
+        except Exception as e:
+            print(f"[ERROR] BERTScore pre-warm failed ({type(e).__name__}: {e}). "
+                  f"bert_score will be 0.0; BLEU/ROUGE are still computed.", flush=True)
 
     # Standard output directory: eval_results/MM-TelcoBench/{timestamp}/
     # timestamp is the full bench name (e.g., run_mmtelco_5g_faults_mcq_Ornith-1.0-35B_20260727_081757)
@@ -531,7 +615,8 @@ def main():
             continue
         try:
             metrics = asyncio.run(run_task(task_key, args.model, args.api_url, args.api_key,
-                                           args.num_prompts, args.request_rate, benchmark_dir))
+                                            args.num_prompts, args.request_rate, benchmark_dir,
+                                            max_tokens=args.max_tokens, use_thinking=args.thinking))
             if metrics:
                 all_metrics[task_key] = metrics
                 console_logs.append(f"{task_key}: accuracy={metrics.get('accuracy', 'N/A')} "

@@ -1,5 +1,156 @@
 # Session Context: LLM Benchmarking Setup
 
+## Date: 2026-12-03
+
+### qwen_mind — state verified; experiment design persisted
+**Status:** ✅ Tap up ~19 days (2,260 requests, upstream_ok) · trainer at
+step ~2,367 (KL ~4.2–5.8, top1_agree ~13–22% — up from ~1–7% on 11-16) ·
+capture data through 12-02 (12-03 file not yet started at check time) ·
+root FS back to 92% (pending cleanup below still matters)
+
+- **Everything since the 2026-11-16 entry is in git + docs.** Entry points:
+  `qwen_mind/AGENTS.md` first, then `qwen_mind/docs/tracker.md` (dated log
+  with full incident records):
+  - **Drain offset bugs found + fixed** (commit `39c1a83`): phantom-byte
+    offset → mid-record starts, first-byte loss, whole-file re-drains
+    (the "117/117 duplicate training" mystery); fresh-start-at-EOF fixed to
+    train the archive from byte 0. Trainer restarted 11-16 08:09
+    (pid 1673425, still the live pid at this check); the full 11-16
+    archive trained exactly once.
+  - **Storage** (commits `2a9fce3`, `840d078`): root-FS audit — was 95%
+    full; ml's uv wheel cache cleaned with user approval (~24 GB freed,
+    95% → 90%). **Still awaiting approval:** pip cache ~12 GB, journal
+    vacuum ~3.4 GB, apt + stray CUDA .deb ~5 GB (~20 GB more).
+  - **Evaluation design + first scorecard** (commits `21b427e`, `19b19ea`):
+    `twin/evaluate.py` built — held-out scorecard (top-1 vs lazy baseline,
+    obvious/branchy split, KL/CE, intent/conf/effort readouts; CPU-only,
+    ~1 min). First run (step 247, 25 records): top1_agree 4.31% vs
+    baseline 2.74% (+1.57 pts), KL 7.67, conf corr −0.06 (expected — see
+    below), effort +0.31, intent 100% (degenerate all-tool tail). Caveat:
+    reader-level held-out only — first clean number = newer traffic vs an
+    older checkpoint (`twin_methodology.md` open issue #6). Bonus fix:
+    `torch.nullcontext` CPU-path crash in `train.py` →
+    `contextlib.nullcontext` (`19b19ea`) — would have killed any trainer
+    start on the CPU auto-fallback.
+  - **NEW `qwen_mind/docs/evaluation_plan.md`** — the experiment design
+    itself: the 6-item test menu, what-to-expect curve (boilerplate first,
+    branchy later, conf last; a flat curve after a week is a legitimate
+    negative result), the readout analysis (conf is the only genuine
+    inference head — Qwen's probabilities are not in the text; intent/
+    effort are read-offs under the current final-hidden-state design),
+    and the open decisions. Persisted 2026-12-03 because the design had
+    only existed in conversation.
+- **Open decisions (owner):** (1) scorecard cadence — daily cron or on
+  demand; (2) move intent/effort readouts pre-generation (true
+  predictions) or keep the current design; (3) approve the remaining ~20 GB
+  root-FS cleanup. Details: `qwen_mind/docs/evaluation_plan.md` §6.
+
+---
+
+## Date: 2026-11-16
+
+### qwen_mind — real traffic captured; tool_calls template bug fixed; doc set added
+**Status:** ✅ Real traffic flowing (user restarted OpenCode ~06:34 UTC) · incident found + fixed · NEW doc set · NEW operating ruling
+
+- **Real traffic now captured**: first check at 06:31 found nothing new in
+  3 days — root cause: OpenCode reads its config at process start, so every
+  session in the running instance predated the 2026-11-13 config switch and
+  went direct to :8000. User fully restarted OpenCode; real traffic started
+  ~06:34. First real exchange: 3,957 tokens / 2,058 reasoning (52%) / ending
+  in a tool call; later exchanges 6,131 and 6,514 tokens (tool-call-
+  dominated); ~1 MB per tap record at top-k=20
+  (`tap_2026-11-16.jsonl` ≈ 40 MB by 06:56, 44 records on disk total).
+- **tool_calls template bug — found + fixed**: 15 of 17 real user records
+  were silently UNUSABLE for training — the Qwen3 chat template runs
+  `tool_call.arguments|items` (expects a mapping), OpenAI records carry
+  assistant tool_calls arguments as a JSON string, vLLM parses the string
+  before templating live requests but raw replay does not →
+  `TypeError: Can only get item pairs from a mapping`, swallowed by
+  `seq_from_record`'s bare except. Fix:
+  `store/replay.py::normalize_messages()` (deepcopy + json.loads each
+  arguments string → dict; unparseable → {}). Verified: 4/4 (11-13) + 21/22
+  (11-16) records usable — the one unusable is the 0-token error record, by
+  design.
+- **twin/train.py fixes (same session)**: online-drain partial-line race
+  (old code read to stat-size, JSONDecodeError'd on a partial line, then
+  advanced the offset past it — record lost forever; a live ~1 MB write is
+  not atomic; now: binary read, consumes COMPLETE lines only, byte-accurate
+  offsets, complete-but-corrupt lines skipped + logged) and the
+  context-budget guard (with max_targets=4096=max_ctx, `input_ids[-0:]`
+  kept the WHOLE context; now targets windowed to the LAST max_targets
+  tokens, n_ctx≤0 → drop). `--max-targets` default 4096 → 2048.
+- **Trainer restarted 06:48 UTC**: old pid 737019 (pre-fix code) stopped,
+  `offsets.json` deleted (previously-dropped records re-learned), new pid
+  1522273 resumed from `latest.pt` at step 15 (weights intact) — now past
+  step 22 (steps 17–22: 10–47 s each, KL ~10.3–11.0, top1_agree 0.8–4%;
+  step 16: 170.6 s under GPU contention — vLLM free slice volatile,
+  ~5.4 GB at the time). One unparseable line skipped + logged during the
+  first drain (transient mid-write artifact; full-file scan of both JSONL
+  files: every line on disk parses — no data lost).
+- **NEW doc set (Poster-Classification style)**: `qwen_mind/AGENTS.md`
+  (agent briefing + ground rules + 9 known pitfalls + delegation
+  conventions — read this first), `qwen_mind/docs/tracker.md` (dated
+  project log: status, 2026-11-13 build day, 2026-11-16 current +
+  incidents + live stats), `qwen_mind/docs/tap_methodology.md`,
+  `qwen_mind/docs/twin_methodology.md`; NOTES.md + README.md extended
+  (read-first pointers, new quirks 7–9, 2026-11-16 status section).
+- **NEW operating ruling (2026-11-16)**: orchestrator mode — the main
+  session is the ORCHESTRATOR for quick answers only (a handful of
+  read-only sub-30 s status checks); any work > ~1 min of compute
+  (training runs, re-scores, batch analysis over the tap logs) is
+  delegated to a background subagent; subagent briefs repeat the
+  operating rules (no background shell jobs, never touch the vLLM engine
+  or any GPU process, commit only touched files); critical numbers
+  (losses, agreement rates, record counts, incident findings) are
+  persisted to `qwen_mind/docs/tracker.md` as they happen. Full wording:
+  `qwen_mind/AGENTS.md` §"Orchestrator & delegation conventions (user
+  ruling 2026-11-16)".
+
+---
+
+## Date: 2026-11-13
+
+### qwen_mind — live "thoughts-lab" on the serving Qwen — BUILT & RUNNING
+**Status:** ✅ Phase 0 + Phase 1 complete, daemons running  
+**Location:** `qwen_mind/` (read `qwen_mind/NOTES.md` FIRST — full plain-language
+explanation, data map, change recipes, ops/restart, known quirks)
+
+**What it is:** a transparent tap proxy (`127.0.0.1:8001`) between OpenCode and
+the local vLLM Qwen3.8-27B-NVFP4 (`:8000`). It passes traffic through
+unchanged, injects `top_logprobs=20`, and logs every exchange to
+`qwen_mind/data/tap_YYYY-MM-DD.jsonl` — prompt, completion, Qwen3's reasoning
+trace, per-token top-20 logprob distributions, timings. A random-init
+178M-param transformer ("MindTwin") trains online from those logs to mirror
+Qwen's behavior (KL distillation + CE + intent/confidence/effort heads).
+
+**Components:** `tap/` (server, logger, run.sh supervisor), `store/`
+(replay, stats), `twin/` (model, train online/offline, monitor, query),
+`capture/`+`probes/` (Phase 2 activation stubs — deferred by owner: live-only,
+no vLLM pause).
+
+**Running state:** tap + supervised restart loop + `twin.train --online`
+(detached via `setsid nohup ...`); OpenCode default provider changed to
+`vllm-rocinante-tap` in `~/.config/opencode/opencode.json` (old direct
+`vllm-rocinante` provider kept as fallback). Checkpoint:
+`qwen_mind/twin/ckpt/latest.pt` (+ `offsets.json` for tail position).
+
+**Key facts / gotchas (full list in NOTES.md):**
+- vLLM emits `delta.reasoning` (not `reasoning_content`); tap handles both.
+- Model vocab is 248320 (model config), NOT `tokenizer.vocab_size` (248044) —
+  template special tokens sit above it; `store/replay.py::model_vocab_size`.
+- `apply_chat_template(tokenize=True)` returns BatchEncoding with FLAT
+  `input_ids` in this transformers version.
+- The model's chat template injects "Reasoning effort is set to xhigh..." into
+  system messages — same text the harness injects into this model's own context
+  (we serve ourselves with it); not a bug/leak.
+- Daemons MUST be `setsid nohup`'d (bare nohup dies with the shell's process
+  group); pkill needs the `tap[.]server` bracket trick to avoid self-match.
+- Sessions started before the config change are NOT captured; new OpenCode
+  sessions are captured automatically.
+- Restart after reboot: two commands in NOTES.md ("Ops" section).
+
+---
+
 ## Date: 2026-08-07
 
 ### HELMET Recall Index Misalignment Bug — FIXED
@@ -200,7 +351,7 @@ LLM-Benchmarking/
 **API Key:**
 ```bash
 # In .env.local
-VLLM_API_KEY=sk-wiXjtW5QKPnsUDaRacZjtA
+VLLM_API_KEY=<VLLM_API_KEY from .env.local>
 ```
 
 **vLLM Server:**

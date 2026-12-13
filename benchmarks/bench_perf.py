@@ -8,11 +8,12 @@ Usage:
     python benchmarks/bench_perf.py --model Ornith-1.0-35B \\
         --api-url http://host:4100/v1 --api-key <key> \\
         --input-len 512 --output-len 512 --num-prompts 100 \\
-        --request-rates 1,2,4,8,16,32
+        --request-rates 1,2,4,8,16,32,64,128,256,512
 """
 
 import argparse
 import json
+import math
 import os
 import random
 import string
@@ -219,8 +220,12 @@ def main():
     p.add_argument("--api-key", required=True, help="API key")
     p.add_argument("--input-len", type=int, default=512, help="Input token length")
     p.add_argument("--output-len", type=int, default=512, help="Output token length")
-    p.add_argument("--num-prompts", type=int, default=100, help="Number of requests")
-    p.add_argument("--request-rates", default="1,2,4,8,16,32",
+    p.add_argument("--num-prompts", type=int, default=100,
+                   help="Minimum number of requests per scenario (high rates auto-scale up)")
+    p.add_argument("--sustain-seconds", type=float, default=2.0,
+                   help="Seconds each request rate is sustained; a scenario uses "
+                        "max(num-prompts, ceil(rate*sustain-seconds)) requests")
+    p.add_argument("--request-rates", default="1,2,4,8,16,32,64,128,256,512",
                    help="Comma-separated request rates in req/s")
     p.add_argument("--output-dir", default="eval_results/", help="Base output directory")
     p.add_argument("--timestamp", type=str, default=None, help="timestamp for output directory (optional, uses datetime.now() if not provided)")
@@ -229,10 +234,19 @@ def main():
     rates = [float(x) for x in args.request_rates.split(",")]
     input_lens = [args.input_len]
     output_lens = [args.output_len]
+    # Model names may contain '/' (HF org prefix) or other path-hostile chars;
+    # sanitize for filesystem use (API calls keep the raw name).
+    safe_model = args.model.replace("/", "_").replace(":", "_").replace(" ", "_")
 
-    # Standard output directory: eval_results/TTFT/Throughput Profiling/{model}_{timestamp}/
-    timestamp = args.timestamp if args.timestamp else datetime.now().strftime("%Y%m%d_%H%M%S")
-    benchmark_dir = os.path.join(args.output_dir, "TTFT", "Throughput Profiling", f"{args.model}_{timestamp}")
+    # Standard output directory: eval_results/TTFT/Throughput Profiling/{run_name}/
+    # When --timestamp is provided (orchestrated runs) it is the full BENCH_NAME
+    # (TIMESTAMP_command_MODEL) and already contains the model -> use it as-is.
+    # Standalone runs keep the traditional {model}_{timestamp}.
+    if args.timestamp:
+        run_name = args.timestamp
+    else:
+        run_name = f"{safe_model}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    benchmark_dir = os.path.join(args.output_dir, "TTFT", "Throughput Profiling", run_name)
     os.makedirs(benchmark_dir, exist_ok=True)
 
     # Collect all results for metadata
@@ -246,14 +260,16 @@ def main():
     print(f"  Input lengths:  {input_lens}")
     print(f"  Output lengths: {output_lens}")
     print(f"  Request rates:  {rates} req/s")
-    print(f"  Num prompts:    {args.num_prompts}")
+    print(f"  Num prompts:    {args.num_prompts} min/scenario "
+          f"(auto-scales to ceil(rate * {args.sustain_seconds}s) for high rates)")
     print(f"  Output dir:     {benchmark_dir}")
     console_logs.append(f"Model: {args.model}")
     console_logs.append(f"API URL: {args.api_url}")
     console_logs.append(f"Input lengths: {input_lens}")
     console_logs.append(f"Output lengths: {output_lens}")
     console_logs.append(f"Request rates: {rates} req/s")
-    console_logs.append(f"Num prompts: {args.num_prompts}")
+    console_logs.append(f"Num prompts: {args.num_prompts} min/scenario "
+                        f"(sustain {args.sustain_seconds}s)")
     print()
 
     scenario_count = 0
@@ -262,20 +278,21 @@ def main():
         for ol in output_lens:
             for rate in rates:
                 scenario_count += 1
-                label = f"{args.model}_i{il}_o{ol}_r{rate}"
+                label = f"{safe_model}_i{il}_o{ol}_r{rate}"
                 sdir = os.path.join(benchmark_dir, f"i{il}_o{ol}")
                 os.makedirs(sdir, exist_ok=True)
+                n_prompts = max(args.num_prompts, math.ceil(rate * args.sustain_seconds))
 
                 print(f"\n{'=' * 60}")
                 print(f"  [{scenario_count}/{total_scenarios}] {label}")
-                print(f"  Requests: {args.num_prompts} | Rate: {rate} req/s")
+                print(f"  Requests: {n_prompts} | Rate: {rate} req/s")
                 print(f"{'=' * 60}")
                 console_logs.append(f"--- {label} ---")
 
                 try:
                     t_start = time.perf_counter()
                     metrics = run_scenario(args.model, args.api_url, args.api_key,
-                                           il, ol, args.num_prompts, rate)
+                                           il, ol, n_prompts, rate)
                     elapsed = time.perf_counter() - t_start
 
                     metrics["label"] = label
@@ -299,11 +316,11 @@ def main():
                         print(f"     ITL: {metrics['mean_itl_ms']:.2f}ms")
                     print(f"     E2E Latency: {metrics['mean_e2el_ms']:.1f}ms "
                           f"(median: {metrics['median_e2el_ms']:.1f}ms)")
-                    print(f"     Completed: {metrics['completed']}/{args.num_prompts} "
+                    print(f"     Completed: {metrics['completed']}/{n_prompts} "
                           f"({metrics['failed']} failed) in {elapsed:.1f}s")
                     console_logs.append(f"Rate {rate}: TTFT={metrics['mean_ttft_ms']:.1f}ms "
                                         f"Throughput={metrics['output_throughput']:.1f} tok/s "
-                                        f"Completed={metrics['completed']}/{args.num_prompts}")
+                                        f"Completed={metrics['completed']}/{n_prompts}")
 
                 except Exception as e:
                     print(f"\n  ERROR at rate {rate} req/s: {e}")
@@ -341,6 +358,8 @@ def main():
         "input_len": str(args.input_len),
         "output_len": str(args.output_len),
         "num_prompts": str(args.num_prompts),
+        "sustain_seconds": str(args.sustain_seconds),
+        "prompt_sizing": "max(num_prompts, ceil(rate * sustain_seconds)) per scenario",
         "request_rates": args.request_rates,
         "timestamp": args.timestamp,
     }

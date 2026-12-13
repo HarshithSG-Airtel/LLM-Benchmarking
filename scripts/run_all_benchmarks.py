@@ -575,7 +575,7 @@ def main():
 
     # Define all sub-benchmarks (38 total) - Groupwise functions for easy reordering
     sub_benchmarks = []
-    # sub_benchmarks.extend(get_bfcl_benchmarks(args.model, args.output_dir, timestamp, log_file_name_prefix))
+    sub_benchmarks.extend(get_bfcl_benchmarks(args.model, args.output_dir, timestamp, log_file_name_prefix))
     sub_benchmarks.extend(get_ttft_benchmarks(args.model, args.output_dir, timestamp, log_file_name_prefix))
     # sub_benchmarks.extend(get_ruler_benchmarks(args.model, args.output_dir, timestamp, log_file_name_prefix))
     sub_benchmarks.extend(get_helmet_benchmarks(args.model, args.output_dir, timestamp, log_file_name_prefix))

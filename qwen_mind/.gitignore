@@ -1,0 +1,6 @@
+# qwen_mind local artifacts (tap logs, train logs, checkpoints)
+data/
+logs/
+twin/ckpt/
+__pycache__/
+*.pyc

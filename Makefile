@@ -46,18 +46,20 @@ SHELL := /bin/bash
 	# Comparison commands
 	compare-ruler compare-helmet compare-bfcl compare-mmlu compare-gpqa compare-ttft compare-mm-telco \
 	# Utilities
-	list-models clean-results
+	list-models clean-results check-envs
 
 # vLLM Configuration
 URL ?= http://ds-mcrn-rocinante.prd.adl.internal:8000/v1
 API_KEY := $(shell grep VLLM_API_KEY .env.local | cut -d= -f2)
 
 # Auto-detect model from vLLM server (fails if vLLM is unreachable)
-# Expects only ONE model to be served on the vLLM server at a time
+# Requires EXACTLY ONE model served; with multiple models, pass MODEL_ID explicitly
 ifeq ($(origin MODEL_ID),undefined)
-  DETECTED_MODEL := $(shell curl -s -m 5 -H "Authorization: Bearer $(API_KEY)" $(URL)/models 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['data'][0]['id'] if d.get('data') else '')" 2>/dev/null)
+  DETECTED_MODEL := $(shell curl -s -m 5 -H "Authorization: Bearer $(API_KEY)" $(URL)/models 2>/dev/null | python3 -c "import sys,json; data=sys.stdin.read().strip(); ids=[m.get('id') for m in (json.loads(data).get('data') or [])] if data else []; print(ids[0] if len(ids)==1 else ('MULTIPLE: '+', '.join(ids)) if ids else '')" 2>/dev/null)
   ifeq ($(DETECTED_MODEL),)
     $(error Cannot detect model from vLLM at $(URL). Is vLLM running with exactly one model?)
+  else ifeq ($(findstring MULTIPLE:,$(DETECTED_MODEL)),MULTIPLE:)
+    $(error vLLM at $(URL) serves multiple models: $(subst MULTIPLE: ,,$(DETECTED_MODEL)). Stop the extras or pass MODEL_ID= explicitly)
   endif
   MODEL_ID := $(DETECTED_MODEL)
 endif
@@ -92,6 +94,19 @@ GPQA_ENV := VLLM_API_KEY=$(API_KEY) OPENAI_API_KEY=$(API_KEY) VLLM_API_URL=$(API
 
 # Environment variables for BFCL (uses MAKEFILE URL, not localhost)
 BFCL_ENV := OPENAI_API_KEY=$(API_KEY) OPENAI_BASE_URL=$(URL) PYTHONPATH=../../scripts
+
+# Model name as registered in BFCL MODEL_CONFIG_MAPPING (may differ from vLLM served name).
+# Models with a separate -FC config entry (native function-calling) default to it so
+# `make run-bfcl` benchmarks tool-calling without extra flags; pass BFCL_MODEL= to override.
+BFCL_FC_MODELS := Qwen3.8-27B Qwen3.6-27B
+ifneq ($(filter $(MODEL_ID),$(BFCL_FC_MODELS)),)
+  BFCL_MODEL ?= $(MODEL_ID)-FC
+else
+  BFCL_MODEL ?= $(MODEL_ID)
+endif
+
+# Concurrent API requests per bfcl generate (default 1 in BFCL is far too slow)
+BFCL_THREADS ?= 8
 
 # Default timeout for all benchmarks (90 min safety net)
 DEFAULT_TIMEOUT := 5400
@@ -219,12 +234,13 @@ help:
 	@echo ""
 	@echo "Utilities:"
 	@echo "  make list-models        List models on vLLM server"
+	@echo "  make check-envs         Preflight: vLLM + envs + paths + disk before a long run"
 	@echo "  make clean-results      Remove all eval_results/"
 
 # ============================================================================
 # Run ALL Benchmarks (Master Script — Sub-Benchmark Level)
 # ============================================================================
-run-all-benchmarks:
+run-all-benchmarks: check-envs
 	@echo "=== Running ALL 31 Sub-Benchmarks Sequentially ==="
 	@echo "Model: $(MODEL_ID)"
 	@echo "Output: $(BASE_OUTPUT)"
@@ -270,6 +286,7 @@ run-bfcl-all:
 		$(MAKE) LOG_FILE=$(LOG_FILE) BENCH_NAME=$(BENCH_NAME) run-bfclv4-eval; \
 	fi
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 # --- Individual sub-benchmarks (called by run-bfcl-all with CATEGORIES) ---
 
@@ -277,162 +294,185 @@ run-bfclv4--simple_python:
 	@echo "=== Running BFCL_V4 simple_python ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category simple_python --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category simple_python --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--simple_java:
 	@echo "=== Running BFCL_V4 simple_java ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category simple_java --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category simple_java --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--simple_javascript:
 	@echo "=== Running BFCL_V4 simple_javascript ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category simple_javascript --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category simple_javascript --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--parallel:
 	@echo "=== Running BFCL_V4 parallel ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category parallel --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category parallel --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--multiple:
 	@echo "=== Running BFCL_V4 multiple ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category multiple --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category multiple --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--parallel_multiple:
 	@echo "=== Running BFCL_V4 parallel_multiple ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category parallel_multiple --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category parallel_multiple --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--irrelevance:
 	@echo "=== Running BFCL_V4 irrelevance ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category irrelevance --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category irrelevance --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--live_simple:
 	@echo "=== Running BFCL_V4 live_simple ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category live_simple --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category live_simple --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--live_parallel:
 	@echo "=== Running BFCL_V4 live_parallel ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category live_parallel --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category live_parallel --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--live_multiple:
 	@echo "=== Running BFCL_V4 live_multiple ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category live_multiple --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category live_multiple --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--live_parallel_multiple:
 	@echo "=== Running BFCL_V4 live_parallel_multiple ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category live_parallel_multiple --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category live_parallel_multiple --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--live_relevance:
 	@echo "=== Running BFCL_V4 live_relevance ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category live_relevance --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category live_relevance --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--live_irrelevance:
 	@echo "=== Running BFCL_V4 live_irrelevance ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category live_irrelevance --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category live_irrelevance --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--multi_turn_base:
 	@echo "=== Running BFCL_V4 multi_turn_base ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category multi_turn_base --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category multi_turn_base --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--multi_turn_miss_func:
 	@echo "=== Running BFCL_V4 multi_turn_miss_func ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category multi_turn_miss_func --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category multi_turn_miss_func --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--multi_turn_miss_param:
 	@echo "=== Running BFCL_V4 multi_turn_miss_param ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category multi_turn_miss_param --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category multi_turn_miss_param --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--multi_turn_long_context:
 	@echo "=== Running BFCL_V4 multi_turn_long_context ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category multi_turn_long_context --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category multi_turn_long_context --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--web_search_base:
 	@echo "=== Running BFCL_V4 web_search_base ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category web_search_base --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category web_search_base --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--web_search_no_snippet:
 	@echo "=== Running BFCL_V4 web_search_no_snippet ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category web_search_no_snippet --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category web_search_no_snippet --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--memory_kv:
 	@echo "=== Running BFCL_V4 memory_kv ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category memory_kv --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category memory_kv --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--memory_vector:
 	@echo "=== Running BFCL_V4 memory_vector ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category memory_vector --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category memory_vector --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--memory_rec_sum:
 	@echo "=== Running BFCL_V4 memory_rec_sum ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category memory_rec_sum --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category memory_rec_sum --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4--format_sensitivity:
 	@echo "=== Running BFCL_V4 format_sensitivity ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category format_sensitivity --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category format_sensitivity --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 # --- Group-level targets (run all sub-benchmarks in a category group) ---
 
@@ -440,29 +480,33 @@ run-bfclv4-non-live:
 	@echo "=== Running BFCL_V4 non_live (7 sub-benchmarks) ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category non_live --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category non_live --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4-live:
 	@echo "=== Running BFCL_V4 live (6 sub-benchmarks) ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category live --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category live --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4-multi-turn:
 	@echo "=== Running BFCL_V4 multi_turn (4 sub-benchmarks) ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category multi_turn --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category multi_turn --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 run-bfclv4-agentic:
 	@echo "=== Running BFCL_V4 agentic (5 sub-benchmarks) ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && $(BFCL_ENV) \
 		BFCL_PROJECT_ROOT=$(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
-		bfcl generate --model $(MODEL_ID) --test-category agentic --result-dir "./")
+		bfcl generate --model $(BFCL_MODEL) --num-threads $(BFCL_THREADS) --test-category agentic --result-dir "./")
 	@echo "Results: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
+	@python3 $(SCRIPT_DIR)/bfcl_error_guard.py --model-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/$(BFCL_MODEL)
 
 # ============================================================================
 # BFCL_V4 Evaluator
@@ -471,7 +515,7 @@ run-bfclv4-eval:
 	@echo "=== Evaluating BFCL V4 results ==="
 	$(call RUN_CMD,cd $(BFCL_DIR) && source $(BFCL_ACTIVATE_REL) && \
 		python bfcl_eval_custom_evaluator.py \
-			--model $(MODEL_ID) \
+			--model $(BFCL_MODEL) \
 			--output-dir $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/ \
 			$(if $(CATEGORIES),--categories $(CATEGORIES),))
 	@echo "Evaluation complete: $(BASE_OUTPUT)BFCL_V4/$(BENCH_NAME)/"
@@ -575,7 +619,8 @@ run-mmtelco-5g-faults-mcq:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/5g_faults_mcq/"
 
 run-mmtelco-mcq:
@@ -588,7 +633,8 @@ run-mmtelco-mcq:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/mcq/"
 
 run-mmtelco-long-qa:
@@ -601,7 +647,8 @@ run-mmtelco-long-qa:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/long_qa/"
 
 run-mmtelco-long-qa-v2:
@@ -614,7 +661,8 @@ run-mmtelco-long-qa-v2:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/long_qa_v2/"
 
 run-mmtelco-blog-qa:
@@ -627,7 +675,8 @@ run-mmtelco-blog-qa:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/blog_qa/"
 
 run-mmtelco-ner-type:
@@ -640,7 +689,8 @@ run-mmtelco-ner-type:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/ner_type/"
 
 run-mmtelco-pcap-filter:
@@ -653,7 +703,8 @@ run-mmtelco-pcap-filter:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/pcap_filter/"
 
 run-mmtelco-image-mcq:
@@ -666,7 +717,8 @@ run-mmtelco-image-mcq:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/image_mcq/"
 
 run-mmtelco-image-qa:
@@ -679,7 +731,8 @@ run-mmtelco-image-qa:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/image_qa/"
 
 run-mmtelco-image-caption:
@@ -692,7 +745,8 @@ run-mmtelco-image-caption:
 		--num-prompts 200 \
 		--request-rate 1 \
 		--output-dir $(BASE_OUTPUT) \
-		--timestamp $(BENCH_NAME))
+		--timestamp $(BENCH_NAME) \
+		$(THINKING_FLAG))
 	@echo "Results: $(BASE_OUTPUT)MM-TelcoBench/$(BENCH_NAME)/image_caption/"
 
 # ============================================================================
@@ -701,8 +755,8 @@ run-mmtelco-image-caption:
 RULER_MODEL_ARGS := base_url=$(API_URL)/completions,model=$(MODEL_ID)
 run-ruler:
 	@echo "=== Running RULER Benchmark ==="
-	$(call RUN_CMD,cd $(shell pwd) && $(BENCH_VENV) benchmarks/run_benchmark.py --model openai-completions --model_args $(RULER_MODEL_ARGS) --tasks ruler_qa_squad --output_path $(BASE_OUTPUT) --model_name $(MODEL_ID) --timestamp $(BENCH_NAME))
-	@echo "Results: $(BASE_OUTPUT)RULER/$(BENCH_NAME)/"
+	$(call RUN_CMD,cd $(shell pwd) && $(BENCH_VENV) benchmarks/run_benchmark.py --model openai-completions --model_args $(RULER_MODEL_ARGS) --tasks ruler_qa_squad --output_path $(BASE_OUTPUT) --model_name $(MODEL_NAME) --timestamp $(BENCH_NAME))
+	@echo "Results: $(BASE_OUTPUT)RULER/$(MODEL_NAME)/$(BENCH_NAME)/"
 
 compare-ruler:
 	@echo "=== Comparing RULER Results ==="
@@ -755,7 +809,7 @@ TTFT_CMD = $(BENCH_VENV) benchmarks/bench_perf.py \
 	--input-len 512 \
 	--output-len 512 \
 	--num-prompts 100 \
-	--request-rates 1,2,4,8,16,32 \
+	--request-rates 1,2,4,8,16,32,64,128,256,512 \
 	--output-dir $(BASE_OUTPUT) \
 	--timestamp $(BENCH_NAME)
 
@@ -860,8 +914,8 @@ run-helmet-all:
 # ============================================================================
 # MMLU-Pro-Sampled (Single Command — Future: Per-Subject Expansion)
 # ============================================================================
-# SUBJECTS ?= all
-SUBJECTS ?= physics, computer science, philosophy, engineering
+SUBJECTS ?= all
+# SUBJECTS ?= physics, computer science, philosophy, engineering
 run-mmlupro:
 	@echo "=== Running MMLU-Pro-Sampled Benchmark ==="
 	@echo "Subjects: $(SUBJECTS)"
@@ -883,6 +937,11 @@ run-mmlupro:
 # ============================================================================
 list-models:
 	curl $(URL)/models -H "Authorization: Bearer $(API_KEY)"
+
+# Preflight: verify vLLM (exactly one model), all python envs, required paths
+# and disk space BEFORE starting a long run. run-all-benchmarks depends on this.
+check-envs:
+	@VLLM_URL=$(URL) VLLM_API_KEY=$(API_KEY) bash scripts/check_envs.sh
 
 clean-results:
 	@echo "Cleaning eval_results/..."

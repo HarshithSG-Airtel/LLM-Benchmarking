@@ -220,11 +220,18 @@ def load_result_file(model: str, category: str) -> dict[str, dict]:
     
     if eval_results_base.exists():
         # Find model directory (may have timestamp suffix)
+        # Prefer the LATEST run dir that actually contains this model's nested
+        # result dir (iterdir order is not sorted; stale partial runs exist)
         model_dir = None
-        for item in eval_results_base.iterdir():
-            if item.is_dir() and model in item.name:
-                model_dir = item
-                break
+        candidates = [item for item in eval_results_base.iterdir()
+                      if item.is_dir() and (item / model).is_dir()]
+        if candidates:
+            model_dir = max(candidates, key=lambda p: p.stat().st_mtime)
+        else:
+            for item in eval_results_base.iterdir():
+                if item.is_dir() and model in item.name:
+                    model_dir = item
+                    break
         
         if model_dir:
             # Check if there's a nested model directory
@@ -364,6 +371,9 @@ def extract_func_calls_from_structured(data) -> list[dict]:
                         except (json.JSONDecodeError, TypeError):
                             pass
                     results.append({"func_name": fname, "params": fparams})
+            elif isinstance(item, list):
+                # Nested step (multi-turn format: [turn][step][call])
+                results.extend(extract_func_calls_from_structured(item))
             elif isinstance(item, str):
                 # String item might be a text response, try to extract func calls
                 text_calls = extract_func_calls_from_text(item)
@@ -598,6 +608,12 @@ def _simple_match_value(model_val: Any, possible_answers: list) -> bool:
     if not isinstance(possible_answers, (list, tuple)):
         possible_answers = [possible_answers]
 
+    # Model output a list/dict that equals the whole expected value
+    # (ground truth stores expected list values directly, not as candidates)
+    if isinstance(model_val, (list, dict)):
+        if str(model_val).strip() == str(possible_answers).strip():
+            return True
+
     for pa in possible_answers:
         # Skip None values
         if pa is None:
@@ -681,22 +697,25 @@ def evaluate_simple_entry(
     is_multiple = len(gt) == 1 and len(list(gt[0].keys())) > 1
 
     if is_parallel:
-        # Check that ALL expected function calls are present (order doesn't matter)
+        # Greedy multiset matching: each expected call must match a distinct
+        # model call with the same name and matching params (order doesn't matter)
+        pool = list(model_func_calls)
         for expected in gt:
             expected_func = list(expected.keys())[0]
             expected_params = expected[expected_func]
-            found = False
-            for mc in model_func_calls:
+            hit = None
+            for idx, mc in enumerate(pool):
                 mc_name = mc["func_name"].replace(".", "_")  # Normalize dots
-                if mc_name.lower() == expected_func.lower().replace(".", "_"):
-                    match, err = _check_param_values(mc["params"], expected_params)
-                    if match:
-                        found = True
-                        break
-                    else:
-                        errors.append(err)
-            if not found:
+                if mc_name.lower() != expected_func.lower().replace(".", "_"):
+                    continue
+                match, _ = _check_param_values(mc["params"], expected_params)
+                if match:
+                    hit = idx
+                    break
+            if hit is None:
                 errors.append(f"Expected function call '{expected_func}' not found or parameters don't match.")
+            else:
+                pool.pop(hit)
 
     elif is_multiple:
         # Single function call with multiple parameters
@@ -704,17 +723,16 @@ def evaluate_simple_entry(
         expected_func = list(expected.keys())[0]
         expected_params = expected[expected_func]
 
-        found = False
-        for mc in model_func_calls:
+        hit = None
+        for idx, mc in enumerate(model_func_calls):
             mc_name = mc["func_name"].replace(".", "_")
-            if mc_name.lower() == expected_func.lower().replace(".", "_"):
-                match, err = _check_param_values(mc["params"], expected_params)
-                if match:
-                    found = True
-                    break
-                else:
-                    errors.append(err)
-        if not found:
+            if mc_name.lower() != expected_func.lower().replace(".", "_"):
+                continue
+            match, _ = _check_param_values(mc["params"], expected_params)
+            if match:
+                hit = idx
+                break
+        if hit is None:
             errors.append(f"Expected function call '{expected_func}' not found.")
 
     else:
@@ -723,33 +741,37 @@ def evaluate_simple_entry(
         expected_func = list(expected.keys())[0]
         expected_params = expected[expected_func]
 
-        found = False
+        # Look up the schema for the expected function (tests may offer several
+        # candidate functions; function[0] is not necessarily the right one)
+        func_desc = None
+        for fdesc in (test_entry.get("function") or [{}]):
+            name = fdesc.get("name", "")
+            if name.replace(".", "_").lower() == expected_func.replace(".", "_").lower():
+                func_desc = fdesc
+                break
+        if func_desc is None:
+            func_desc = (test_entry.get("function") or [{}])[0]
+        required = func_desc.get("parameters", {}).get("required", [])
+
+        hit = None
+        last_err = ""
         for mc in model_func_calls:
             mc_name = mc["func_name"].replace(".", "_")
-            if mc_name.lower() == expected_func.lower().replace(".", "_"):
-                # Function name matches - mark as found even if params don't match
-                found = True
+            if mc_name.lower() != expected_func.lower().replace(".", "_"):
+                continue
+            match, err = _check_required_params(mc["params"], required, expected_func)
+            if not match:
+                last_err = err
+                continue
 
-                # Check required params from function description
-                func_desc = test_entry.get("function", [{}])[0]
-                required = func_desc.get("parameters", {}).get("required", [])
-                param_details = func_desc.get("parameters", {}).get("properties", {})
+            match, err = _check_param_values(mc["params"], expected_params)
+            if match:
+                hit = mc
+                break
+            last_err = err
 
-                match, err = _check_required_params(mc["params"], required, expected_func)
-                if not match:
-                    errors.append(err)
-                    continue
-
-                match, err = _check_param_values(mc["params"], expected_params)
-                if match:
-                    found = True
-                    break
-                else:
-                    errors.append(err)
-                    continue
-
-        if not found:
-            errors.append(f"Expected function call '{expected_func}' not found in model output.")
+        if hit is None:
+            errors.append(last_err or f"Expected function call '{expected_func}' not found in model output.")
 
     if errors:
         return False, errors
@@ -770,10 +792,13 @@ def evaluate_irrelevance_entry(
     Model should NOT call any function.
     Returns (is_correct, list_of_errors).
     """
-    if isinstance(model_result, str):
-        output_text = model_result
-    elif isinstance(model_result, list):
+    if isinstance(model_result, list):
+        # Structured FC result: detect calls directly before text regex fallback
+        if extract_func_calls_from_structured(model_result):
+            return False, ["Model should NOT make any function call, but it did."]
         output_text = json.dumps(model_result)
+    elif isinstance(model_result, str):
+        output_text = model_result
     else:
         output_text = str(model_result)
 
@@ -797,10 +822,13 @@ def evaluate_relevance_entry(
     Model SHOULD call the correct function.
     Returns (is_correct, list_of_errors).
     """
-    if isinstance(model_result, str):
-        output_text = model_result
-    elif isinstance(model_result, list):
+    if isinstance(model_result, list):
+        # Structured FC result: detect calls directly before text regex fallback
+        if extract_func_calls_from_structured(model_result):
+            return True, []
         output_text = json.dumps(model_result)
+    elif isinstance(model_result, str):
+        output_text = model_result
     else:
         output_text = str(model_result)
 
@@ -883,7 +911,10 @@ def evaluate_multi_turn_entry(
         else:
             model_turn_calls = extract_func_calls_from_text(str(model_turn))
 
-        # Compare function call sequences (order matters)
+        # Compare function call sequences (order matters): expected calls must
+        # appear as an in-order subsequence of the model's calls for this turn
+        # (extra model calls are allowed)
+        ptr = 0
         for gt_call_str in gt_turn:
             # Parse GT call string: "func_name(param=val, ...)"
             gt_calls = extract_func_calls_from_text(gt_call_str)
@@ -903,16 +934,19 @@ def evaluate_multi_turn_entry(
             gt_func_name = _normalize_func_name(gt_func["func_name"])
             gt_params = gt_func["params"]
 
-            # Find matching call in model output
+            # Advance through the model's calls looking for a matching call
             found = False
-            for mc in model_turn_calls:
+            while ptr < len(model_turn_calls):
+                mc = model_turn_calls[ptr]
+                ptr += 1
                 mc_name = _normalize_func_name(mc["func_name"])
-                if mc_name.lower() == gt_func_name.lower():
-                    # Check parameters
-                    match, err = _check_param_values(mc["params"], gt_params)
-                    if match:
-                        found = True
-                        break
+                if mc_name.lower() != gt_func_name.lower():
+                    continue
+                # Check parameters
+                match, _ = _check_param_values(mc["params"], gt_params)
+                if match:
+                    found = True
+                    break
 
             if not found:
                 errors.append(
@@ -1413,14 +1447,20 @@ def main():
         result_dir = RESULT_DIR / "BFCL_v4" / args.model
     if not result_dir.exists():
         # Check if results are in the standardized eval_results location
-        # bfcl generates results to: {REPO_ROOT}/eval_results/BFCL_V4/{model}_{timestamp}/
+        # bfcl generates results to: {REPO_ROOT}/eval_results/BFCL_V4/{BENCH_NAME}/{model}/
         eval_results_dir = PROJECT_ROOT / "eval_results" / "BFCL_V4"
         # Find the model directory (may have timestamp suffix)
         if eval_results_dir.exists():
-            for item in eval_results_dir.iterdir():
-                if item.is_dir() and args.model in item.name:
-                    result_dir = item
-                    break
+            # Prefer run dirs that actually contain this model's nested result dir
+            candidates = [item for item in eval_results_dir.iterdir()
+                          if item.is_dir() and (item / args.model).is_dir()]
+            if not candidates:
+                # Fall back to run dirs named after the base model (no -FC suffix)
+                base_model = args.model.removesuffix("-FC")
+                candidates = [item for item in eval_results_dir.iterdir()
+                              if item.is_dir() and base_model in item.name]
+            if candidates:
+                result_dir = max(candidates, key=lambda p: p.stat().st_mtime)
     if not result_dir.exists():
         print(f"Error: Result directory not found: {result_dir}", file=sys.stderr)
         print(f"Run 'bfcl generate' first to generate model responses.", file=sys.stderr)

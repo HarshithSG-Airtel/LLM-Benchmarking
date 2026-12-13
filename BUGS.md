@@ -435,8 +435,8 @@ BFCL_V4 (8) → TTFT (1) → GPQA (5) → RULER (1) → MM-TelcoBench (10) → H
 1. Removed broken symlink
 2. Created proper `.env` file with:
    ```
-   VLLM_API_KEY=sk-wiXjtW5QKPnsUDaRacZjtA
-   OPENAI_API_KEY=sk-wiXjtW5QKPnsUDaRacZjtA
+   VLLM_API_KEY=<VLLM_API_KEY from .env.local>
+   OPENAI_API_KEY=<VLLM_API_KEY from .env.local>
    OPENAI_BASE_URL=http://ds-poc-debian-core-04.prd.adl.internal:4100/v1
    ```
 3. Fixed ROOT_DIR in BFCL Makefile to point to project root (was pointing to `gorilla/`)
@@ -768,7 +768,7 @@ run-ruler:
 
 Add a line to `.env.local`:
 ```bash
-OPENAI_API_KEY=sk-wiXjtW5QKPnsUDaRacZjtA
+OPENAI_API_KEY=<VLLM_API_KEY from .env.local>
 ```
 
 **Pros:**
@@ -1381,3 +1381,89 @@ logging.basicConfig(format='%(name)s - %(message)s', level=logging.INFO)
 - Each log line will have one timestamp (from orchestrator)
 - Easier to read and parse logs
 - No impact on actual benchmark execution or results
+
+### 38. MM-TelcoBench: 4 Tasks Produce No Results, 5G Accuracy Always 0.0, BERTScore Silently 0.0
+**Status:** ✅ Fixed
+**Date:** 2026-09-16
+**Severity:** High
+
+**What the Bug Is:**
+In the Qwen3.8-27B run (`eval_results/MM-TelcoBench/20260817_182723_run_all_benchmarks_Qwen3.8-27B/`), only 3 of 10 tasks produced usable metrics. Four distinct root causes were found, all in `benchmarks/bench_mm_telco.py`:
+
+1. **`long_qa_v2`, `blog_qa`, `pcap_filter` skipped — data file paths wrong.**
+   The TASKS config pointed at filenames that do not exist. The local `mm_telco/` clone is complete and byte-identical to the upstream repo (`gagan-iitb/MM-TelcoBench` @ commit `8f190784a`, verified via the GitHub API at that exact commit; local file sizes match upstream byte-for-byte). The correct filenames are:
+   - `long_qa_v2`: `Long_Telecom_Question_Answering/LONG_TelcoBench_V2.csv` (file exists in the **V1** directory, 3,077 rows, 3 candidate answers)
+   - `blog_qa`: `Long_Telecom_Blog_Question_Answering/Telecom_blog_long_bench.csv` (only file in that dir; `Blog_QA.csv` never existed upstream)
+   - `pcap_filter`: `Scenario_Based_PCAP_Filter_QA/pcap_Bench_500.csv` (only file in that dir; `PCAP_Filter_QA.csv` never existed upstream)
+   Log evidence: `[SKIP] Data file not found: ...`. The orchestrator marked these `✓ completed successfully` because `make` exits 0.
+2. **`5g_faults_mcq` accuracy always 0.0 (every model).**
+   The `Answer` column is a Python-style list with single quotes, e.g. `['Option 4', 'Option 6']`. `parse_mcq_multi_row` used `json.loads`, which always raises on single quotes → `correct_answers = []` → no prediction could ever match → accuracy mathematically forced to 0.0. All 356 rows in the CSV are in this format (verified 100%).
+3. **`extract_mcq_answer` truncated bare multi-letter responses.**
+   Responses like `B, D, F` (no "answer:" prefix) fell through to the single-letter fallback → only the first letter was kept. 47 of Qwen3.8-27B's 200 predictions were multi-letter. Also, `OPTION 3` returned the digit `'3'` instead of the letter `'C'`.
+4. **`compute_bert_score` swallowed all exceptions and returned 0.0.**
+   On 2026-08-21 BERTScore's `roberta-large` was not in the HF cache, so every call failed (download blocked) and silently produced 0.0 for `long_qa`. The model is cached now; the failure mode is still a silent no-op.
+
+**How the Code Flows:**
+1. `run_task()` loads data via `os.path.join("mm_telco", task_cfg["path"])` → missing file → `[SKIP]` → returns `None` → no result files, empty task dir.
+2. `parse_mcq_multi_row()` → `json.loads("['Option 4']")` → `JSONDecodeError` → `correct_answers = []`.
+3. Scoring: `if pred and any(p in correct_answers for p in pred)` → `any(p in [] ...)` → always False.
+4. `compute_bert_score()` → `except Exception: return 0.0` → silent.
+
+**Fix:**
+1. Corrected the three TASKS paths (see list above).
+2. New `parse_answer_list()` helper: tries `json.loads`, then `ast.literal_eval`, then regex-extracts `Option N` tokens; `parse_mcq_multi_row` warns when an Answer cell parses to nothing.
+3. Multi-correct scoring changed from "any overlap" to **exact-set match** (`sorted(set(pred)) == sorted(set(correct_answers))`) for parity with the official 5G README baselines. `extract_mcq_answer` gained a branch for bare letter sequences (`B, D, F`, `(A), (B)`) and `OPTION N` now maps digits to letters.
+4. `compute_bert_score` now logs the first failure loudly; `main()` pre-warms BERTScore (one dummy `score()` call) when any requested task uses it, so a missing model download fails at startup instead of mid-run.
+
+**Verification:**
+- Unit tests: `parse_mcq_multi_row` returns non-empty answers for all 356 rows; `extract_mcq_answer` passes 8/8 cases including `B, D, F` → `['B','D','F']`.
+- Parse test: `long_qa_v2` (3,077 rows), `blog_qa` (1,000 rows), `pcap_filter` (500 rows) — first 200 rows of each yield non-empty question + reference answer.
+- Offline re-score of **existing** saved predictions (no API calls) with the fixed scorer, exact-set:
+  - Qwen3.6-27B (`20260802_034901`): 0.0 → **0.2350**
+  - Qwen3.8-27B (`20260817_182723`): 0.0 → **0.4600**
+  - Falcon-H1R-7B (`20260730_210411`): 0.0 → **0.1400** (any-overlap would be 0.855)
+  - Falcon-H1-Tiny-90M-Base: unscoreable (all 200 requests errored)
+  - Qwen3.6-35B-A3B (`20260728_081442`): **invalid run** — run before the 5G CSV cleanup (bug #23); all 200 saved questions are empty and all predictions are empty, so the run answered a blank prompt. Must be re-run.
+- Updated `metrics` in the three re-scored result JSONs in place (predictions untouched); `accuracy_any_overlap` kept for reference.
+
+**Remaining / Out of Scope:**
+- `image_qa` / `image_caption` still run text-only and still have **no metrics** (the metrics block only scores type `open_ended`, not `image_open_ended`). Skipped per request (image tasks not required).
+- `image_mcq` is still `[SKIP] Unsupported task type` (skipped per request).
+- Re-run needed to get fresh numbers for: `long_qa_v2`, `blog_qa`, `pcap_filter` (never ran), `5g_faults_mcq` for Qwen3.6-35B-A3B (invalid run), `long_qa` bert for any future run (now pre-warmed + cached).
+- `LLM Benchmarks.xlsx` MM-Telco sheet still shows the old 0.0 values for 5g_faults_mcq (Qwen3.8-27B, Falcon-H1R-7B) — not updated automatically.
+- See also bug #23 (same 5G zero-accuracy symptom; its row-cleanup fix was necessary but not sufficient).
+
+### 39. BFCL_V4 100% Inference Errors — vLLM Served Without Tool-Choice Flags
+**Status:** ✅ Code fixed (2026-09-16) / ⏳ vLLM restart + BFCL re-run pending
+**Date:** 2026-09-16
+**Severity:** High
+
+**What the Bug Is:**
+In the `Qwen3-Next-80B-A3B-Thinking-FP8` run (`20260916_190848_run_all_benchmarks_...`), all four BFCL_V4 groups failed at the error guard with ~100% inference errors (1390/1390, 3637/3641, 4437/4441, 5213/5217) — while the **same** vLLM server was simultaneously completing TTFT 100/100 (0 failed) and generating HELMET results normally. The error guard's "vLLM most likely died mid-run" message misdiagnosed the cause.
+
+**Root Cause:**
+The vLLM server was started without `--enable-auto-tool-choice` / `--tool-call-parser`. vLLM accepts plain chat completions but returns HTTP 400 for any request containing `tools` + `tool_choice: "auto"`:
+```
+"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set
+```
+BFCL_V4 is the only benchmark in the suite that sends native tool calls, so only BFCL failed. Every BFCL result entry held `Error during inference: Error code: 400 - {...}`, which the guard counted as an "inference error" and (correctly) aborted on.
+
+**Contributing factors:**
+- Model was not in BFCL's `MODEL_CONFIG_MAPPING` → fell back to the auto-detected `OpenAICompletionsHandler` (warning in log).
+- `make check-envs` only probed `/v1/models` (200 OK), so preflight passed while tool calling was broken.
+- The error guard's failure message guessed "server died" instead of showing the actual error text.
+
+**Evidence:**
+- Live probe against the running server: plain chat → 200; chat with `tools` + `tool_choice:"auto"` → 400 with the message above.
+- `eval_results/BFCL_V4/20260916_190848_.../Qwen3-Next-80B-A3B-Thinking-FP8/live/BFCL_v4_live_simple_result.json` — every entry is the 400 tool-choice error.
+- Same master log: TTFT `Completed: 100/100 (0 failed)` at all six request rates.
+
+**Fixes (applied 2026-09-16):**
+1. `scripts/check_envs.sh` — preflight now sends one tiny tool-calling probe and fails with an explicit restart instruction when the server rejects tool choice.
+2. `scripts/bfcl_error_guard.py` — prints a sample of the first actual error entry on failure, so the real cause appears in the log.
+3. `gorilla/berkeley-function-call-leaderboard/bfcl_eval/constants/model_config.py` — registered `Qwen3-Next-80B-A3B-Thinking-FP8` (Prompt) and `Qwen3-Next-80B-A3B-Thinking-FP8-FC` (native FC) with `QwenAPIHandler`, mirroring the `Qwen3.6-35B-A3B` pair.
+4. `VLLM_Hosting_Commands.md` — documented the Qwen3-Next serve command incl. the required `--enable-auto-tool-choice --tool-call-parser qwen3_xml`.
+
+**Pending (operational, not code):**
+- Restart the Qwen3-Next vLLM server with `--enable-auto-tool-choice --tool-call-parser qwen3_xml` (after the in-flight all-benchmarks run finishes; Path 1).
+- Re-run the four BFCL_V4 groups for `20260916_190848_run_all_benchmarks_Qwen3-Next-80B-A3B-Thinking-FP8`, then the evaluator + `make compare-bfcl`.

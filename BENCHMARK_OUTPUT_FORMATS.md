@@ -181,7 +181,7 @@ CONFIGURATION
 
 Model Type: openai-completions
 vLLM Endpoint: http://ds-poc-debian-core-04.prd.adl.internal:4100/v1/completions
-API Key: sk-wiXjtW5QKPnsUDaRacZjtA (from .env.local)
+API Key: <VLLM_API_KEY from .env.local> (from .env.local)
 
 Generation Parameters:
   - temperature: 0.0

@@ -165,6 +165,7 @@ class AnswerPredictor:
 
     def main(self):
         timestamp = getattr(self, 'bench_timestamp', None)
+        orchestrated = timestamp is not None
         if not timestamp:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -176,14 +177,19 @@ class AnswerPredictor:
         if not os.path.exists(output_dir):
             os.makedirs(output_dir)
 
+        # In orchestrated runs the timestamp is the full BENCH_NAME
+        # (TIMESTAMP_command_MODEL) and already contains the model, so the
+        # model tag is only added for standalone runs.
+        model_tag = "" if orchestrated else f"{self.safe_model_name}_"
+
         if self.few_shot_n is None:
-            csv_filename = os.path.join(output_dir, f"{self.prompt_type}_{self.safe_model_name}_{timestamp}.csv")
-            log_filename = os.path.join(output_dir, f"{self.prompt_type}_{self.safe_model_name}_{timestamp}.log")
-            outputs_filename = os.path.join(output_dir, f"{self.prompt_type}_{self.safe_model_name}_{timestamp}_outputs.jsonl")
+            csv_filename = os.path.join(output_dir, f"{self.prompt_type}_{model_tag}{timestamp}.csv")
+            log_filename = os.path.join(output_dir, f"{self.prompt_type}_{model_tag}{timestamp}.log")
+            outputs_filename = os.path.join(output_dir, f"{self.prompt_type}_{model_tag}{timestamp}_outputs.jsonl")
         else:
-            csv_filename = os.path.join(output_dir, f"{self.prompt_type}_{self.safe_model_name}_{self.few_shot_n}_{timestamp}.csv")
-            log_filename = os.path.join(output_dir, f"{self.prompt_type}_{self.safe_model_name}_{self.few_shot_n}_{timestamp}.log")
-            outputs_filename = os.path.join(output_dir, f"{self.prompt_type}_{self.safe_model_name}_{self.few_shot_n}_{timestamp}_outputs.jsonl")
+            csv_filename = os.path.join(output_dir, f"{self.prompt_type}_{model_tag}{self.few_shot_n}_{timestamp}.csv")
+            log_filename = os.path.join(output_dir, f"{self.prompt_type}_{model_tag}{self.few_shot_n}_{timestamp}.log")
+            outputs_filename = os.path.join(output_dir, f"{self.prompt_type}_{model_tag}{self.few_shot_n}_{timestamp}_outputs.jsonl")
 
         if not os.path.exists(os.path.dirname(log_filename)):
             os.makedirs(os.path.dirname(log_filename))

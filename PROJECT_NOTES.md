@@ -114,7 +114,7 @@ Consolidating all benchmark commands into a single parent Makefile with consiste
 ### vLLM Configuration
 
 **Endpoint:** `http://ds-poc-debian-core-04.prd.adl.internal:4100/v1`
-**API Key:** From `.env.local` (`VLLM_API_KEY=sk-wiXjtW5QKPnsUDaRacZjtA`)
+**API Key:** From `.env.local` (`VLLM_API_KEY=<VLLM_API_KEY from .env.local>`)
 **Primary Model:** `Ornith-1.0-35B`
 
 ---
@@ -596,7 +596,7 @@ python eval.py \
   --output_dir output/Ornith-1.0-35B/cite \
   --use_vllm_serving \
   --endpoint_url http://ds-poc-debian-core-04.prd.adl.internal:4100/v1 \
-  --api_key sk-wiXjtW5QKPnsUDaRacZjtA \
+  --api_key <VLLM_API_KEY from .env.local> \
   --use_chat_template true
 ```
 
