@@ -59,12 +59,23 @@ def build_model(vocab, device):
 
 
 def _topk_tensors(targets, device):
-    """Pack per-position top-k sets into (n, kmax) id/logprob tensors."""
-    kmax = max(len(t["topk"]) for t in targets)
+    """Pack per-position top-k sets into (n, kmax) id/logprob tensors.
+
+    Distinct token strings can map to the same id after re-encoding; their probabilities are
+    SUMMED (one id, one probability) instead of appearing twice (which double-counted mass).
+    """
+    import math
+    rows = []
+    for t in targets:
+        acc = {}
+        for tid, lp in t["topk"]:
+            acc[tid] = acc.get(tid, 0.0) + math.exp(lp)
+        rows.append([(tid, math.log(min(p, 1.0))) for tid, p in acc.items()])
+    kmax = max(1, max(len(r) for r in rows))
     ids = torch.full((len(targets), kmax), -1, dtype=torch.long, device=device)
-    lps = torch.zeros(len(targets), kmax, dtype=torch.float32, device=device)
-    for i, t in enumerate(targets):
-        for j, (tid, lp) in enumerate(t["topk"]):
+    lps = torch.full((len(targets), kmax), float("-inf"), dtype=torch.float32, device=device)
+    for i, r in enumerate(rows):
+        for j, (tid, lp) in enumerate(r):
             ids[i, j] = tid
             lps[i, j] = lp
     return ids, lps
@@ -89,7 +100,12 @@ def sequence_loss(model, seq, device, use_amp):
     pad = tk_ids == -1
     safe_ids = tk_ids.clamp(min=0)
 
-    kl_total = 0.0
+    # Forward KL(teacher || student) over the teacher's top-k ids + one "everything else" bucket.
+    # Teacher probs are the RAW exp(logprob) (sum = 1 - m_out), plus the tail mass m_out.
+    # (Old code: KL went through .item() -> no gradient at all, and the target summed to 1 + m_out.)
+    kl_sum = pos_logits.new_zeros(())
+    xent_sum = pos_logits.new_zeros(())
+    ent_sum = 0.0
     ce = F.cross_entropy(pos_logits, tgt_ids)
 
     CHUNK = 128
@@ -100,26 +116,26 @@ def sequence_loss(model, seq, device, use_amp):
         pl = pos_logits[sl]                                   # (c, V)
         logp = F.log_softmax(pl, dim=-1)
         lse_all = torch.logsumexp(pl, dim=-1)                 # (c,)
-        # Qwen's implied distribution over the observed top-k
-        mass = torch.exp(tk_lps[sl]).sum(dim=-1)              # (c,)
-        m_out = (1.0 - mass).clamp(min=0.0, max=1.0 - 1e-6)
-        q = torch.exp(tk_lps[sl]) / (1.0 - m_out).clamp(min=1e-9).unsqueeze(-1)
-        q = q.masked_fill(pad[sl], 0.0)
-        gathered = logp.gather(1, safe_ids[sl])
-        neg_kl_topk = -(q * gathered).sum(dim=-1)             # -sum q_j log p_j
-        # twin's mass on the complement of the observed top-k, stably:
-        # log p_other = log(1 - Z_topk/Z) = log1p(-exp(lse_t - lse_all))
+        p_t = torch.exp(tk_lps[sl]).masked_fill(pad[sl], 0.0)            # teacher top-k probs
+        m_out = (1.0 - p_t.sum(dim=-1)).clamp(min=0.0)                    # teacher tail mass
+        log_ps = logp.gather(1, safe_ids[sl]).masked_fill(pad[sl], 0.0)  # student log-probs on top-k
         lse_t = torch.logsumexp(pl.gather(1, safe_ids[sl]).masked_fill(pad[sl], float("-inf")), dim=-1)
-        log_p_other = torch.log1p(-torch.exp((lse_t - lse_all).clamp(max=-1e-9)))
-        neg_kl_other = m_out * (-log_p_other)
-        kl_total = kl_total + (neg_kl_topk + neg_kl_other).sum().item()
+        log_ps_other = torch.log1p(-torch.exp((lse_t - lse_all).clamp(max=-1e-6)))
+        xent = -(p_t * log_ps).sum(-1) - m_out * log_ps_other              # H(teacher, student)
+        with torch.no_grad():
+            lp_t = tk_lps[sl].masked_fill(pad[sl], 0.0)
+            ent = -(p_t * lp_t).sum(-1) - torch.where(m_out > 0, m_out * torch.log(m_out.clamp(min=1e-12)),
+                                                      torch.zeros_like(m_out))
+        xent_sum = xent_sum + xent.sum()
+        ent_sum += float(ent.sum())
+        kl_sum = kl_sum + (xent - ent).sum()                 # KL = H(t,s) - H(t), >= 0, has grad
 
         with torch.no_grad():
             pred = pl.argmax(dim=-1)
             top1_correct += int((pred == tgt_ids[sl]).sum())
             top1_total += int(e - s)
 
-    kl = kl_total / n
+    kl = kl_sum / n
     with torch.no_grad():
         agree = top1_correct / max(1, top1_total)
 
@@ -130,7 +146,7 @@ def sequence_loss(model, seq, device, use_amp):
 
     total = (config.W_KL * kl + config.W_CE * ce + config.W_INTENT * intent
              + config.W_CONF * conf + config.W_EFFORT * effort)
-    stats = {"kl": float(kl), "ce": ce.item(), "intent": intent.item(),
+    stats = {"kl": float(kl.detach()), "teacher_entropy": ent_sum / n, "ce": ce.item(), "intent": intent.item(),
              "conf": conf.item(), "effort": effort.item(), "agree": agree,
              "n_ctx": L, "n_tgt": n}
     return total, stats
@@ -168,20 +184,26 @@ class Trainer:
     # ---- checkpoints ----
     def save(self, path=None):
         path = path or config.CKPT_DIR / "latest.pt"
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
         torch.save({
             "step": self.step, "n_seq": self.n_seq,
             "state_dict": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "d_model": config.TWIN_D_MODEL, "n_layers": config.TWIN_N_LAYERS,
             "n_heads": config.TWIN_N_HEADS, "vocab": self.model.vocab_size,
-        }, path)
+            "rope_fixed": True,
+        }, tmp)
+        os.replace(tmp, path)   # atomic: a crash mid-write never destroys the only checkpoint
 
     def load(self, path=None):
         path = path or config.CKPT_DIR / "latest.pt"
         if not Path(path).exists():
             return False
         ck = torch.load(path, map_location="cpu")
+        if not ck.get("rope_fixed"):
+            raise SystemExit(f"{path} was trained with the old (wrong) RoPE; move it aside and retrain")
         self.model.load_state_dict(ck["state_dict"])
         self.optimizer.load_state_dict(ck["optimizer"])
         self.step = ck["step"]
@@ -196,26 +218,33 @@ def _fmt_stats(stats):
             f"top1_agree={stats['agree'] * 100:.1f}% ctx={stats['n_ctx']} tgt={stats['n_tgt']}")
 
 
-def run_offline(trainer, data_path, steps, max_ctx, max_targets):
+def run_offline(trainer, data_path, steps, max_ctx, max_targets, seed=0):
+    """Epochs over ALL usable records, reshuffled each epoch (old code re-read the same first
+    32 records forever)."""
+    import random
+    records = replay.load_records(data_path)
+    seqs, meta = replay.build_sequences(records, trainer.tokenizer, max_ctx=max_ctx,
+                                        max_targets=max_targets, limit=None)
+    if not seqs:
+        log(f"[offline] no usable sequences in {data_path} (skipped={meta['skipped']})")
+        return
+    log(f"[offline] {len(seqs)} sequences aligned={meta['aligned']} skipped={meta['skipped']}")
+    rng = random.Random(seed)
+    epoch = 0
     while trainer.step < steps:
-        records = replay.load_records(data_path)
-        seqs, meta = replay.build_sequences(
-            records, trainer.tokenizer, max_ctx=max_ctx, max_targets=max_targets,
-            limit=32, )
-        if not seqs:
-            log(f"[offline] no usable sequences in {data_path} (skipped={meta['skipped']})")
-            break
-        log(f"[offline] batch={len(seqs)} aligned={meta['aligned']}")
-        for seq in seqs:
+        order = list(range(len(seqs)))
+        rng.shuffle(order)
+        for i in order:
             if trainer.step >= steps:
                 break
             t0 = time.time()
-            stats = trainer.train_step(seq)
-            dt = time.time() - t0
-            log(f"[step {trainer.step}] {_fmt_stats(stats)} {dt:.1f}s")
-        trainer.save()
+            stats = trainer.train_step(seqs[i])
+            log(f"[step {trainer.step}] ep={epoch} {_fmt_stats(stats)} {time.time() - t0:.1f}s")
+            if trainer.step % 200 == 0:
+                trainer.save()
+        epoch += 1
     trainer.save()
-    log(f"[offline] done at step {trainer.step}")
+    log(f"[offline] done at step {trainer.step} ({epoch} epochs over {len(seqs)} sequences)")
 
 
 def _taped_files():

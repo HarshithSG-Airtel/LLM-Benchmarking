@@ -120,48 +120,68 @@ def normalize_messages(messages):
     return msgs
 
 
-def seq_from_record(rec, tokenizer, max_ctx=4096, max_targets=4096):
-    """Build one training sequence from a tapped record. Returns None if unusable."""
+SKIP_REASONS = ("empty", "template", "tokenize_mismatch", "missing_topk", "too_long")
+
+
+def _tok_id(text):
+    """vLLM with return_tokens_as_token_ids=true sends tokens as 'token_id:123'."""
+    if isinstance(text, str) and text.startswith("token_id:"):
+        try:
+            return int(text[9:])
+        except ValueError:
+            return None
+    return None
+
+
+def seq_from_record(rec, tokenizer, max_ctx=4096, max_targets=4096, why=None):
+    """Build one training sequence whose context is EXACTLY what the teacher saw.
+
+    Returns None (and records the reason in `why`) instead of building a sequence with holes.
+    The old version dropped tokens that did not re-encode to one id, skipped positions with no
+    top-k, kept the LAST max_targets tokens after a prompt-only context, and left-truncated
+    the prompt (losing system prompt + tools) -- each of which made the student condition on a
+    prefix the teacher never saw, while `aligned` was forced to True.
+    """
+    def skip(reason):
+        if why is not None:
+            why[reason] = why.get(reason, 0) + 1
+        return None
+
     req = rec.get("request") or {}
     resp = rec.get("response") or {}
     messages = req.get("messages")
     tokens = resp.get("tokens") or []
     if not messages or not tokens or rec.get("error"):
-        return None
+        return skip("empty")
 
-    tools = req.get("tools")
-    try:
-        out = tokenizer.apply_chat_template(
-            normalize_messages(messages), tools=tools or None,
-            add_generation_prompt=True, tokenize=True)
+    # render with the SAME template kwargs the client sent (thinking / effort change the prompt)
+    params = {**(req.get("params") or {}), **req}       # tap stores them under request.params
+    tmpl_kw = dict(params.get("chat_template_kwargs") or {})
+    for k in ("enable_thinking", "reasoning_effort"):
+        if params.get(k) is not None:
+            tmpl_kw.setdefault(k, params[k])
+    if resp.get("prompt_token_ids"):
+        input_ids = list(resp["prompt_token_ids"])     # exact ids from vLLM: no re-templating
+    else:
         try:
-            ii = out["input_ids"]
-            if isinstance(ii, (list, tuple)) and ii and isinstance(ii[0], int):
-                input_ids = list(ii)
-            else:
-                input_ids = list(ii[0])
-        except (TypeError, KeyError, IndexError):
-            input_ids = list(out)
-    except Exception:
-        return None
+            out = tokenizer.apply_chat_template(
+                normalize_messages(messages), tools=req.get("tools") or None,
+                add_generation_prompt=True, tokenize=True, **tmpl_kw)
+            ii = out["input_ids"] if hasattr(out, "keys") else out
+            input_ids = list(ii[0]) if ii and isinstance(ii[0], (list, tuple)) else list(ii)
+        except Exception:
+            return skip("template")
 
-    # map generated token texts -> token ids
-    full_text = "".join(t.get("t") or "" for t in tokens)
-    target_ids = tokenizer.encode(full_text, add_special_tokens=False) if full_text else []
-    aligned = len(target_ids) == len(tokens)
-    if not aligned:
-        # per-entry fallback: keep only entries that encode to exactly one id
-        target_ids = []
-        keep = []
-        for t in tokens:
-            enc = tokenizer.encode(t.get("t") or "", add_special_tokens=False)
-            if len(enc) == 1:
-                target_ids.append(enc[0])
-                keep.append(t)
-        tokens = keep
-        aligned = True
-    if not target_ids:
-        return None
+    # target ids: exact ids from vLLM when available, else re-encode the WHOLE text and require
+    # a 1:1 match (anything else means we cannot know which ids Qwen actually sampled)
+    ids = [_tok_id(t.get("t")) for t in tokens]
+    if all(i is not None for i in ids):
+        target_ids = ids
+    else:
+        full_text = "".join(t.get("t") or "" for t in tokens)
+        target_ids = tokenizer.encode(full_text, add_special_tokens=False) if full_text else []
+        if len(target_ids) != len(tokens):
+            return skip("tokenize_mismatch")
 
     targets = []
     for i, tok in enumerate(tokens):
@@ -169,50 +189,41 @@ def seq_from_record(rec, tokenizer, max_ctx=4096, max_targets=4096):
         for text, lp in tok.get("k") or []:
             if lp is None:
                 continue
-            enc = tokenizer.encode(text or "", add_special_tokens=False)
-            if len(enc) == 1:
-                topk.append((enc[0], lp))
+            tid = _tok_id(text)
+            if tid is None:
+                enc = tokenizer.encode(text or "", add_special_tokens=False)
+                tid = enc[0] if len(enc) == 1 else None
+            if tid is not None:
+                topk.append((tid, lp))
         if not topk:
-            continue
-        targets.append({
-            "id": target_ids[i],
-            "lp": tok.get("lp"),
-            "topk": topk,
-            "reasoning": bool(tok.get("reasoning")),
-        })
-    if not targets:
-        return None
+            return skip("missing_topk")      # a hole would shift every later position
+        targets.append({"id": target_ids[i], "lp": tok.get("lp"), "topk": topk,
+                        "reasoning": bool(tok.get("reasoning"))})
 
-    # Window the exchange to the budget. Targets alone must fit WITH some
-    # context left (n_ctx <= 0 previously fell through: input_ids[-0:]
-    # keeps the WHOLE context, silently breaking the budget). Take the
-    # LAST max_targets tokens (the most recent generation) so the window
-    # is contiguous with the left-truncated context.
-    if len(targets) > max_targets:
-        targets = targets[-max_targets:]
-    n_ctx = max_ctx - len(targets)
-    if n_ctx <= 0:
-        return None
-    if len(input_ids) > n_ctx:
-        input_ids = input_ids[-n_ctx:]
+    # Budget: keep the FULL prompt and the FIRST max_targets generated tokens, so the window is
+    # contiguous with exactly the prefix the teacher conditioned on. Too long -> skip, not truncate.
+    targets = targets[:max_targets]
+    if len(input_ids) + len(targets) > max_ctx:
+        return skip("too_long")
 
     return {
         "input_ids": input_ids,
         "targets": targets,
         "intent": _intent_label(rec),
-        "conf": _mean_conf(tokens),
-        "effort": math.log1p(sum(1 for t in tokens if t.get("reasoning"))),
+        "conf": _mean_conf(tokens[: len(targets)]),
+        "effort": math.log1p(sum(1 for t in tokens[: len(targets)] if t.get("reasoning"))),
         "n_reasoning_tokens": sum(1 for t in tokens if t.get("reasoning")),
         "n_tokens": len(tokens),
-        "aligned": aligned,
+        "aligned": True,
     }
 
 
 def build_sequences(records, tokenizer, max_ctx=4096, max_targets=4096, limit=None):
     seqs = []
     n_aligned = n_skipped = 0
+    why = {}
     for rec in records:
-        s = seq_from_record(rec, tokenizer, max_ctx=max_ctx, max_targets=max_targets)
+        s = seq_from_record(rec, tokenizer, max_ctx=max_ctx, max_targets=max_targets, why=why)
         if s is None:
             n_skipped += 1
         else:
@@ -220,4 +231,4 @@ def build_sequences(records, tokenizer, max_ctx=4096, max_targets=4096, limit=No
             seqs.append(s)
         if limit and len(seqs) >= limit:
             break
-    return seqs, {"skipped": n_skipped, "aligned": n_aligned}
+    return seqs, {"skipped": n_skipped, "aligned": n_aligned, "skip_reasons": why}

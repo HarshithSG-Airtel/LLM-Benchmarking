@@ -1,0 +1,12 @@
+# Scorecard fields (coding-first). Composite = weighted mean over fields that were run;
+# coverage is printed next to it, and composites are only compared at equal coverage.
+fields:
+  coding_gen:            {weight: 25, label: "Coding: generation",   benches: [livecodebench]}
+  coding_agentic:        {weight: 20, label: "Coding: agentic/edit", benches: []}   # planned (see README_LLMBENCH.md)
+  tool_use:              {weight: 15, label: "Tool use",             benches: [bfcl_v4]}
+  reasoning:             {weight: 15, label: "Reasoning/math",       benches: [gpqa_diamond, aime]}
+  long_context:          {weight: 10, label: "Long context",         benches: [ruler_niah]}
+  knowledge:             {weight: 5,  label: "Knowledge",            benches: [mmlu_pro]}
+  instruction_following: {weight: 5,  label: "Instruction following", benches: [ifeval]}
+  domain_telco:          {weight: 5,  label: "Telco domain",         benches: [mm_telco]}
+coding_fields: [coding_gen, coding_agentic, tool_use]

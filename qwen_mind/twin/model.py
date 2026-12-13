@@ -30,8 +30,12 @@ def _rotate(x, cos, sin):
     # x: (B, H, T, hd)
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
-    rot = torch.cat([x2, x1], dim=-1)
-    return x * cos.unsqueeze(1) - rot * sin.unsqueeze(1)
+    # standard RoPE: rotate_half(x) = [-x2, x1]; x*cos + rotate_half(x)*sin.
+    # (Previous version computed x*cos - [x2, x1]*sin, which is not a rotation: the second half
+    # got the wrong sign, so attention depended on the SUM of positions. Old checkpoints were
+    # trained with that bug and are not compatible.)
+    rot = torch.cat([-x2, x1], dim=-1)
+    return x * cos.unsqueeze(1) + rot * sin.unsqueeze(1)
 
 
 class Block(nn.Module):

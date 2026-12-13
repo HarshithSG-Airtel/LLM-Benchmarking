@@ -1,0 +1,46 @@
+# Suites = which benchmarks run and how big. Same suite => comparable numbers.
+# Rough wall-clock for a 27B thinking model on one RTX PRO 6000 (most time is generation).
+smoke:          # ~30-45 min: wiring check, NOT for model decisions
+  livecodebench: {limit: 30}
+  gpqa_diamond:  {limit: 40, repeats: 1}
+  aime:          {years: [2025], repeats: 1}
+  mmlu_pro:      {limit: 200}
+  ifeval:        {limit: 100}
+  mm_telco:      {tasks: {mcq: 50, 5g_faults: 50, ner_type: 50}}
+  ruler_niah:    {lengths: [32768], per_cell: 5}
+  bfcl_v4:       {categories: [simple_python, multiple, live_simple, multi_turn_base], limit: 20}
+  perf:          {concurrency: [1, 16], prompts_per_conc: 4}
+
+core:           # ~6-10 h: the default scorecard
+  # thinking models routinely need >32k tokens on hard code/math; truncation is reported, not hidden
+  livecodebench: {date_from: "2025-01-01", repeats: 1, max_tokens: 65536}
+  gpqa_diamond:  {repeats: 4}
+  aime:          {years: [2025, 2026], repeats: 4, max_tokens: 65536}
+  mmlu_pro:      {frac: 0.2}
+  ifeval:        {}
+  mm_telco:      {tasks: {mcq: 300, 5g_faults: 356, ner_type: 300}}
+  ruler_niah:    {lengths: [32768, 65536, 131072], per_cell: 20}
+  bfcl_v4:       {categories: [non_live, live, multi_turn]}
+  perf:          {concurrency: [1, 8, 32, 64]}
+
+full:           # overnight+: tighter CIs, memory agentic BFCL
+  livecodebench: {date_from: "2024-08-01", repeats: 3, max_tokens: 81920}
+  gpqa_diamond:  {repeats: 8}
+  aime:          {years: [2025, 2026], repeats: 8, max_tokens: 81920}
+  mmlu_pro:      {frac: 1.0}
+  ifeval:        {repeats: 2}
+  mm_telco:      {tasks: {mcq: 1000, 5g_faults: 356, ner_type: 1000}}
+  ruler_niah:    {lengths: [32768, 65536, 131072, 200000], per_cell: 50}
+  bfcl_v4:       {categories: [non_live, live, multi_turn, memory]}
+  perf:          {shapes: [[1024, 256], [8192, 512]], concurrency: [1, 8, 32, 64, 128]}
+
+tiny:           # ~5 min: plumbing check of every runner (numbers meaningless)
+  livecodebench: {limit: 4}
+  gpqa_diamond:  {limit: 4, repeats: 1}
+  aime:          {years: [2025], limit: 3, repeats: 1}
+  mmlu_pro:      {limit: 6}
+  ifeval:        {limit: 6}
+  mm_telco:      {tasks: {mcq: 3, 5g_faults: 3, ner_type: 3}}
+  ruler_niah:    {lengths: [16384], per_cell: 2}
+  bfcl_v4:       {categories: [simple_python], limit: 5}
+  perf:          {concurrency: [4], prompts_per_conc: 4}

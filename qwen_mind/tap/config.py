@@ -4,9 +4,12 @@ from pathlib import Path
 
 # Repo-anchored paths (qwen_mind/ lives inside LLM-Benchmarking/)
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
-LOG_DIR = ROOT / "logs"
-CKPT_DIR = ROOT / "twin" / "ckpt"
+# Bulky, regenerable-or-disposable data lives on /mnt/tmp (local NVMe, WIPED on VM reboot):
+# / has little free space. Tap captures are NOT regenerable -- copy anything you need to keep.
+_BIG = Path(os.environ.get("QWENMIND_BIG_DIR", "/mnt/tmp/qwen_mind"))
+DATA_DIR = Path(os.environ.get("QWENMIND_DATA_DIR", _BIG / "data"))
+LOG_DIR = Path(os.environ.get("QWENMIND_LOG_DIR", _BIG / "logs"))
+CKPT_DIR = Path(os.environ.get("QWENMIND_CKPT_DIR", _BIG / "twin_ckpt"))
 
 # Tap
 TAP_HOST = "127.0.0.1"

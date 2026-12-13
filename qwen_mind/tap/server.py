@@ -30,15 +30,28 @@ _HOP_HEADERS = {
 }
 
 
-async def _upstream_request(path, method, body, headers, stream):
+async def _upstream_request(path, method, body, headers, stream, raw=None):
     url = config.UPSTREAM.rstrip("/") + path
     fwd = {k: v for k, v in headers.items() if k.lower() not in _HOP_HEADERS}
     if "authorization" not in {k.lower() for k in fwd}:
         fwd["Authorization"] = "Bearer EMPTY"
     client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=10, pool=10))
-    req = client.build_request(method, url, content=json.dumps(body).encode(), headers=fwd)
-    resp = await client.send(req, stream=stream)
+    content = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = client.build_request(method, url, content=content, headers=fwd)
+    try:
+        resp = await client.send(req, stream=stream)
+    except httpx.TransportError as e:
+        # upstream down: answer like a gateway instead of a 500 traceback from the tap
+        await client.aclose()
+        err = json.dumps({"error": {"message": f"qwen_mind tap: upstream {config.UPSTREAM} unreachable: {e}",
+                                    "type": "upstream_unavailable"}}).encode()
+        return _DummyClient(), httpx.Response(502, content=err, headers={"content-type": "application/json"})
     return client, resp
+
+
+class _DummyClient:
+    async def aclose(self):
+        pass
 
 
 def _session_id(headers: dict) -> str:
@@ -119,6 +132,7 @@ def _finish_record(state, req_body, headers, t0, ttft, error=None, aborted=False
             "finish_reason": state.get("finish_reason"),
             "usage": state.get("usage"),
             "tokens": state.get("tokens", []),
+            "prompt_token_ids": state.get("prompt_token_ids"),
         },
         "timing": {
             "ttft_s": round(ttft - t0, 4) if ttft else None,
@@ -139,34 +153,64 @@ async def models(req: Request):
     return JSONResponse(content=json.loads(body))
 
 
+def _strip_logprobs(obj):
+    """Remove logprobs the TAP injected, so the client gets what it asked for."""
+    for ch in obj.get("choices") or []:
+        ch.pop("logprobs", None)
+        ch.pop("token_ids", None)
+    for k in ("prompt_token_ids", "prompt_logprobs", "prompt_text"):
+        obj.pop(k, None)
+    return obj
+
+
+async def _log(rec):
+    # json.dumps + write of ~1 MB records must not block the event loop (other streams stall)
+    try:
+        await asyncio.to_thread(logger.write, rec)
+    except Exception:
+        import traceback
+        print("TAP LOG FAIL:\n" + traceback.format_exc(), flush=True)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: Request):
     t0 = time.time()
-    try:
-        body = await req.json()
-    except Exception:
-        body = {}
+    raw_req = await req.body()
     headers = dict(req.headers)
-    original_body = body
     try:
-        if body.get("logprobs") is None:
-            body["logprobs"] = True
-        if body.get("top_logprobs") is None:
-            body["top_logprobs"] = config.TOP_LOGPROBS_K
+        body = json.loads(raw_req)
+        assert isinstance(body, dict)
     except Exception:
-        body = original_body
+        # fail-open: forward the client's bytes untouched (old code forwarded `{}`), capture nothing
+        client, resp = await _upstream_request("/chat/completions", "POST", None, headers, stream=False,
+                                               raw=raw_req)
+        data = await resp.aread()
+        await client.aclose()
+        return Response(content=data, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type", "application/json"))
+    original_body = dict(body)
+    injected = body.get("logprobs") is None and body.get("top_logprobs") is None
+    if injected:
+        body["logprobs"] = True
+        body["top_logprobs"] = config.TOP_LOGPROBS_K
+        # exact token ids for replay (no lossy re-tokenization of token strings)
+        body["return_tokens_as_token_ids"] = True
+        body["return_token_ids"] = True      # + prompt_token_ids: the exact context Qwen saw
 
     stream = bool(body.get("stream"))
     client, resp = await _upstream_request("/chat/completions", "POST", body, headers, stream=stream)
+
+    if resp.status_code == 400 and injected:
+        await resp.aclose()
+        await client.aclose()
+        body, injected = original_body, False
+        client, resp = await _upstream_request("/chat/completions", "POST", body, headers, stream=stream)
 
     # non-200: forward as-is, log error
     if resp.status_code != 200:
         err_body = await resp.aread()
         await client.aclose()
-        try:
-            logger.write(_finish_record({}, body, headers, t0, None, error=err_body[:2000].decode("utf-8", "replace")))
-        except Exception:
-            pass
+        await _log(_finish_record({}, body, headers, t0, None, error=err_body[:2000].decode("utf-8", "replace")))
         return Response(content=err_body, status_code=resp.status_code,
                         media_type=resp.headers.get("content-type", "application/json"))
 
@@ -183,6 +227,7 @@ async def chat_completions(req: Request):
             state["tool_calls"] = msg.get("tool_calls")
             state["finish_reason"] = ch.get("finish_reason")
             state["usage"] = obj.get("usage")
+            state["prompt_token_ids"] = obj.get("prompt_token_ids")
             lp = ch.get("logprobs") or {}
             for tok in lp.get("content") or []:
                 state.setdefault("tokens", []).append({
@@ -192,10 +237,12 @@ async def chat_completions(req: Request):
                 })
         except Exception:
             state = {}
-        try:
-            logger.write(_finish_record(state, body, headers, t0, t0))
-        except Exception:
-            pass
+        await _log(_finish_record(state, body, headers, t0, t0))
+        if injected:
+            try:
+                raw = json.dumps(_strip_logprobs(json.loads(raw))).encode()
+            except Exception:
+                pass
         return Response(content=raw, media_type=resp.headers.get("content-type", "application/json"))
 
     async def gen():
@@ -207,14 +254,19 @@ async def chat_completions(req: Request):
                 if ttft is None and line.startswith("data:"):
                     ttft = time.time()
                 out = line + "\n"
-                yield out
                 if line.startswith("data:"):
                     payload = line[5:].strip()
                     if payload and payload != "[DONE]":
                         try:
-                            _extract_stream_chunk(json.loads(payload), state)
+                            chunk = json.loads(payload)
+                            if chunk.get("prompt_token_ids") and not state.get("prompt_token_ids"):
+                                state["prompt_token_ids"] = chunk["prompt_token_ids"]
+                            _extract_stream_chunk(chunk, state)
+                            if injected:
+                                out = "data: " + json.dumps(_strip_logprobs(chunk)) + "\n"
                         except Exception:
                             pass
+                yield out
         except (asyncio.CancelledError, Exception):
             aborted = True
             raise
@@ -227,11 +279,14 @@ async def chat_completions(req: Request):
                 await client.aclose()
             except Exception:
                 pass
+            rec = None
             try:
-                logger.write(_finish_record(state, body, headers, t0, ttft, aborted=aborted))
+                rec = _finish_record(state, body, headers, t0, ttft, aborted=aborted)
             except Exception:
-                import traceback
-                print("TAP LOG FAIL:\n" + traceback.format_exc(), flush=True)
+                pass
+            if rec is not None:
+                # schedule the write; don't await inside a possibly-cancelled generator
+                asyncio.get_running_loop().create_task(_log(rec))
 
     return StreamingResponse(
         gen(),

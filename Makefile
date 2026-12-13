@@ -10,43 +10,9 @@ SHELL := /bin/bash
 # 31 Sub-Benchmarks total
 # ============================================================================
 
-.	PHONY: help \
-	run-all-benchmarks \
-	run-all \
-	# BFCL_V4
-	run-bfclv4 run-bfcl-all \
-	run-bfclv4-non-live run-bfclv4-live run-bfclv4-multi-turn run-bfclv4-agentic \
-	run-bfclv4-eval \
-	run-bfclv4--simple_python run-bfclv4--simple_java run-bfclv4--simple_javascript \
-	run-bfclv4--parallel run-bfclv4--multiple run-bfclv4--parallel_multiple \
-	run-bfclv4--irrelevance \
-	run-bfclv4--live_simple run-bfclv4--live_parallel run-bfclv4--live_multiple \
-	run-bfclv4--live_parallel_multiple run-bfclv4--live_relevance run-bfclv4--live_irrelevance \
-	run-bfclv4--multi_turn_base run-bfclv4--multi_turn_miss_func \
-	run-bfclv4--multi_turn_miss_param run-bfclv4--multi_turn_long_context \
-	run-bfclv4--web_search_base run-bfclv4--web_search_no_snippet \
-	run-bfclv4--memory_kv run-bfclv4--memory_vector run-bfclv4--memory_rec_sum run-bfclv4--format_sensitivity \
-	# GPQA sub-benchmarks
-	run-gpqa run-gpqa-zero-shot run-gpqa-5-shot run-gpqa-self-consistency \
-	run-gpqa-zero-shot-chain-of-thought run-gpqa-chain-of-thought \
-	# RULER sub-benchmarks
-	run-ruler \
-	# MM-TelcoBench sub-benchmarks
-	run-mmtelco run-mmtelco-5g-faults-mcq run-mmtelco-mcq run-mmtelco-long-qa \
-	run-mmtelco-long-qa-v2 run-mmtelco-blog-qa run-mmtelco-ner-type \
-	run-mmtelco-pcap-filter run-mmtelco-image-mcq run-mmtelco-image-qa \
-	run-mmtelco-image-caption \
-	# HELMET sub-benchmarks
-	run-helmet run-helmet-all \
-	run-helmet-citation run-helmet-longqa run-helmet-summ \
-	run-helmet-icl run-helmet-rag run-helmet-rerank run-helmet-recall \
-	run-helmet-niah run-helmet-ruler \
-	# MMLU-Pro (single command)
-	run-mmlupro \
-	# Comparison commands
-	compare-ruler compare-helmet compare-bfcl compare-mmlu compare-gpqa compare-ttft compare-mm-telco \
-	# Utilities
-	list-models clean-results check-envs
+.DEFAULT_GOAL := help
+# NOTE: superseded by llmbench (see README_LLMBENCH.md). Kept for reference/legacy runs.
+.PHONY: help run-all-benchmarks run-all run-bfclv4 run-bfcl-all run-bfclv4-non-live run-bfclv4-live run-bfclv4-multi-turn run-bfclv4-agentic run-bfclv4-eval run-bfclv4--simple_python run-bfclv4--simple_java run-bfclv4--simple_javascript run-bfclv4--parallel run-bfclv4--multiple run-bfclv4--parallel_multiple run-bfclv4--irrelevance run-bfclv4--live_simple run-bfclv4--live_parallel run-bfclv4--live_multiple run-bfclv4--live_parallel_multiple run-bfclv4--live_relevance run-bfclv4--live_irrelevance run-bfclv4--multi_turn_base run-bfclv4--multi_turn_miss_func run-bfclv4--multi_turn_miss_param run-bfclv4--multi_turn_long_context run-bfclv4--web_search_base run-bfclv4--web_search_no_snippet run-bfclv4--memory_kv run-bfclv4--memory_vector run-bfclv4--memory_rec_sum run-bfclv4--format_sensitivity run-gpqa run-gpqa-zero-shot run-gpqa-5-shot run-gpqa-self-consistency run-gpqa-zero-shot-chain-of-thought run-gpqa-chain-of-thought run-ruler run-mmtelco run-mmtelco-5g-faults-mcq run-mmtelco-mcq run-mmtelco-long-qa run-mmtelco-long-qa-v2 run-mmtelco-blog-qa run-mmtelco-ner-type run-mmtelco-pcap-filter run-mmtelco-image-mcq run-mmtelco-image-qa run-mmtelco-image-caption run-helmet run-helmet-all run-helmet-citation run-helmet-longqa run-helmet-summ run-helmet-icl run-helmet-rag run-helmet-rerank run-helmet-recall run-helmet-niah run-helmet-ruler run-mmlupro compare-ruler compare-helmet compare-bfcl compare-mmlu compare-gpqa compare-ttft compare-mm-telco list-models clean-results check-envs
 
 # vLLM Configuration
 URL ?= http://ds-mcrn-rocinante.prd.adl.internal:8000/v1

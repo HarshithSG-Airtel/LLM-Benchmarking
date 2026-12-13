@@ -25,3 +25,9 @@ gpqa/logs/
 
 # local tooling
 .opencode/
+
+# llmbench: per-sample outputs and raw tool outputs stay on disk, not in git
+results/runs/*/samples/
+results/runs/*/bfcl/
+results/runs/*/perf/*.log
+qwen_mind/twin/ckpt/

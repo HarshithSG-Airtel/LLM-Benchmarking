@@ -1,0 +1,49 @@
+# Models under test. Everything that changes how a model is queried lives HERE,
+# not in name regexes. Key = short id used in results/reports.
+defaults:
+  base_url: http://localhost:8000/v1
+  api_key_env: VLLM_API_KEY      # read from env (.env.local is sourced by scripts/llmbench); optional
+  thinking: true
+  max_tokens: 32768              # generous: truncation is reported as truncated%, never silently scored
+  context_len: 131072
+  concurrency: 32
+  timeout_s: 3600                # per request
+  tool_mode: fc                  # BFCL: fc (native tool calls) | prompt
+  sampling: {temperature: 0.6, top_p: 0.95, top_k: 20, seed: 1234}
+  extra_body: {}
+
+models:
+  qwen3.8-27b-nvfp4:
+    served_name: nvidia/Qwen3.8-27B-NVFP4
+    context_len: 262144
+    notes: vLLM --reasoning-parser qwen3 --tool-call-parser qwen3_xml (see VLLM_Hosting_Commands.md)
+
+  qwen3.8-27b-nvfp4-nothink:
+    served_name: nvidia/Qwen3.8-27B-NVFP4
+    thinking: false
+    max_tokens: 8192
+    context_len: 262144
+    sampling: {temperature: 0.7, top_p: 0.8, top_k: 20, seed: 1234}
+    extra_body: {chat_template_kwargs: {enable_thinking: false}}
+
+  qwen3.6-27b:
+    served_name: Qwen3.6-27B
+  qwen3.6-35b-a3b:
+    served_name: Qwen3.6-35B-A3B
+  ornith-1.0-35b:
+    served_name: Ornith-1.0-35B
+  falcon-h1r-7b:
+    served_name: Falcon-H1R-7B
+    context_len: 65536
+
+  # Distillation (qwen_mind/kd). Serve with qwen_mind/kd/serve_student.sh on :8002.
+  qwen3.5-0.8b-base:            # untrained student = the baseline the distilled one must beat
+    served_name: qwen3.5-0.8b-base
+    base_url: http://localhost:8002/v1
+    context_len: 65536
+    concurrency: 16
+  qwen-mind-student:
+    served_name: qwen-mind-student
+    base_url: http://localhost:8002/v1
+    context_len: 65536
+    concurrency: 16
